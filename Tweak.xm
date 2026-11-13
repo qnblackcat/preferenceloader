@@ -7,6 +7,7 @@
 
 #import "prefs.h"
 #import "PLRootList.h"
+#import "PLSearchIndex.h"
 #import "PLCrashLog.h"
 
 #define DEBUG_TAG "PreferenceLoader"
@@ -126,6 +127,15 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 			}
 			_extraPrefsGroupSectionID = groupIndex;
 			PLLog(@"group index is %ld", (long)_extraPrefsGroupSectionID);
+
+			// Settings search is a CoreSpotlight query; see PLSearchIndex.h.
+			NSMutableArray *searchEntries = [NSMutableArray array];
+			for(PSSpecifier *specifier in _loadedSpecifiers) {
+				NSString *name = specifier.name;
+				if(MSHookIvar<NSInteger>(specifier, "cellType") == PSGroupCell || [name length] == 0) continue;
+				[searchEntries addObject:[NSDictionary dictionaryWithObjectsAndKeys:name, @"name", specifier.identifier ?: name, @"identifier", nil]];
+			}
+			dispatch_async(dispatch_get_main_queue(), ^{ PLIndexEntriesForSearch(searchEntries); });
 		}
 	}
 	return MSHookIvar<id>(self, "_specifiers");

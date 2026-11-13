@@ -1,6 +1,7 @@
 #import "PLRootList.h"
 #import "PLSwiftMeta.h"
 #import "PLHeap.h"
+#import "PLSearchIndex.h"
 #import <UIKit/UIKit.h>
 #import <roothide.h>
 #import "prefs.h"
@@ -300,6 +301,14 @@ static NSArray<NSString *> *PLTweakTitles(void) {
         }
         [found sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
         titles = [found copy];
+
+        // Make the entries findable from Settings' search box, once per launch. The rows here are
+        // keyed by title, so the title is also what the search result's URL names.
+        NSMutableArray *searchEntries = [NSMutableArray array];
+        for (NSString *title in titles) {
+            [searchEntries addObject:@{ @"name": title, @"identifier": title }];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ PLIndexEntriesForSearch(searchEntries); });
     });
     return titles;
 }

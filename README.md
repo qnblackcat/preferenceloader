@@ -1,3 +1,10 @@
+### Changes in this fork ###
+* **Search support:** your tweaks now show up when you search in Settings and in the SpringBoard Spotlight.
+* **Why it was missing:** since iOS 16, Settings search reads a Spotlight index that Apple builds only from its own built-in pages. Tweak entries are added at runtime, so they were never in it.
+* **What changed:** at launch, each tweak entry is now added to that index, the same way Settings adds its own pages. Tapping a result opens the tweak's page (`prefs:root=<identifier>`, see `PLSearchIndex.m`).
+* **Tested on:** iOS 16.3.1 and 17.1.1. iOS 15 should work in theory but is untested. iOS 18 uses the same code but is untested, and tapping a result there may not open the tweak's page.
+
+---
 This is a drop-in replacement for Thomas Moore's PreferenceLoader project.
 I personally found this necessary, as there were various things about the existing PreferenceLoader I did not like.
 
