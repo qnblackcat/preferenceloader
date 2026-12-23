@@ -1,6 +1,7 @@
 #import <Preferences/Preferences.h>
 #import <substrate.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 // jbroot(): see the note in prefs.xm. Resolves the install prefix at runtime, so the same build
 // works on rootful, rootless and roothide.
 #import <roothide.h>
@@ -189,6 +190,19 @@ static BOOL gPLUserAskedToPop = NO;
 static CFTimeInterval gPLPaneShownAt = 0;
 static const CFTimeInterval kPLRefusalWindow = 2.0;
 
+// When the app last came back to the foreground. A page opened from a pane is only protected from
+// the removal that follows a return, not from one shortly after the pane appeared: a tweak may
+// close its own page in code at any time, and that must keep working.
+static CFTimeInterval gPLReturnedAt = 0;
+
+// Whether one of our panes is on this stack, at the top or below pages it opened.
+static BOOL PLStackHasPane(UINavigationController *navigation) {
+	for (UIViewController *controller in navigation.viewControllers) {
+		if (PLRootListIsFilledContainer(controller)) return YES;
+	}
+	return NO;
+}
+
 // The housekeeping pop does not only follow the push. Leaving Settings with a pane open and coming
 // back rebuilds the model, Settings re-resolves the destination for the selected row, still does
 // not recognise the identifier, and pops -- the same removal as at push time, arriving however long
@@ -204,7 +218,7 @@ static void PLReopenRefusalWindowOnForeground(void) {
 	                                                object:nil
 	                                                 queue:nil
 	                                            usingBlock:^(NSNotification *notification) {
-		gPLPaneShownAt = CACurrentMediaTime();
+		gPLPaneShownAt = gPLReturnedAt = CACurrentMediaTime();
 		PLRootListNoteForeground();
 		PLRootListNote(@"[nav] foreground: reopened the refusal window");
 	}];
@@ -333,11 +347,12 @@ static BOOL PLIsSwiftUIObject(id object) {
 	PLRootListNote([NSString stringWithFormat:@"[nav] pop (ours %d) from [%@]",
 	                PLRootListIsFilledContainer(self.topViewController),
 	                PLDescribeStack(self)]);
-	if (!PLRootListIsFilledContainer(self.topViewController)) return %orig;
+	if (!PLStackHasPane(self)) return %orig;
 
 	BOOL interactive = self.interactivePopGestureRecognizer.state == UIGestureRecognizerStateBegan ||
 	                   self.interactivePopGestureRecognizer.state == UIGestureRecognizerStateChanged;
-	BOOL expired = CACurrentMediaTime() - gPLPaneShownAt > kPLRefusalWindow;
+	BOOL onPane = PLRootListIsFilledContainer(self.topViewController);
+	BOOL expired = CACurrentMediaTime() - (onPane ? gPLPaneShownAt : gPLReturnedAt) > kPLRefusalWindow;
 	if (gPLUserAskedToPop || interactive || expired) {
 		gPLUserAskedToPop = NO;
 		// The pane is not released here: that would run the tweak's own teardown, which not
@@ -351,6 +366,40 @@ static BOOL PLIsSwiftUIObject(id object) {
 	// few turns.
 	PLRootListHoldRootScroll();
 	return nil;
+}
+
+%end
+
+%end
+/* }}} */
+
+/* {{{ Pages a pane opens (iOS 18+)
+   SwiftUI's navigation controller overrides pushViewController:animated: and wraps every plain
+   controller in a hosting controller of its own. Its record of the stack stops at the selected row,
+   so it takes that wrapper for the row's destination, and the next time it re-evaluates -- a window
+   tint change or a switch to dark mode is enough -- it replaces the page inside with what it
+   resolved for the row. The entries borrow connectedHeadphone as their identifier, so what appears
+   is Apple's headphones page.
+
+   The pane itself is safe because the Navigation hooks put it on the stack without a wrapper. A page
+   opened from a pane is pushed the same way here, by going past SwiftUI's override to
+   UINavigationController's implementation. */
+%group PanePages
+
+%hook PLSwiftUINavigationController
+
+- (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
+	// SwiftUI pushes its own destinations already wrapped; those stay its business.
+	BOOL wrapped = [NSStringFromClass(controller.class) containsString:@"NavigationStackHostingController"];
+	if (wrapped || !PLStackHasPane((UINavigationController *)self)) {
+		%orig;
+		return;
+	}
+	PLRootListNote([NSString stringWithFormat:@"[nav] pushing %@ without a SwiftUI wrapper",
+	                NSStringFromClass(controller.class)]);
+	struct objc_super target = { self, UINavigationController.class };
+	((void (*)(struct objc_super *, SEL, UIViewController *, BOOL))objc_msgSendSuper)(
+		&target, _cmd, controller, animated);
 }
 
 %end
@@ -383,6 +432,14 @@ static BOOL PLIsSwiftUIObject(id object) {
 	if (objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
 		%init(RootList);
 		%init(Navigation);
+		// SwiftUI is linked by Settings, so the class is already there. If a release renames it, pages
+		// go back to being wrapped, and nothing else is affected.
+		Class swiftUINavigation = objc_getClass("SwiftUI.UIKitNavigationController");
+		if (swiftUINavigation != Nil) {
+			%init(PanePages, PLSwiftUINavigationController = swiftUINavigation);
+		}
+		PLRootListNote([NSString stringWithFormat:@"SwiftUI navigation class %@",
+		               swiftUINavigation ? @"found" : @"missing"]);
 		PLReopenRefusalWindowOnForeground();
 		PLRootListNote(@"root list injector installed");
 	}
