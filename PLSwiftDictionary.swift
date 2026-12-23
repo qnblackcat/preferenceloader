@@ -39,3 +39,29 @@ public func PLSwiftDictionarySetValue(_ dictionary: UnsafeMutableRawPointer,
     store(hashableKey)
     return true
 }
+
+/// The class of the storage object a non-empty `[Key: Value]` keeps, for the given key and value
+/// metadata; nil when Key is not Hashable. A native dictionary is one reference to an instance of
+/// a class specialised on both element types, so comparing that class with the one in a field
+/// tells whether the field holds exactly this dictionary type (PLSwiftDictionaryFieldMatches).
+@_cdecl("PLSwiftDictionaryStorageClass")
+public func PLSwiftDictionaryStorageClass(_ keyType: UnsafeRawPointer,
+                                          _ valueType: UnsafeRawPointer) -> UnsafeRawPointer? {
+    let keyMetatype = unsafeBitCast(keyType, to: Any.Type.self)
+    let valueMetatype = unsafeBitCast(valueType, to: Any.Type.self)
+    guard let hashableKey = keyMetatype as? any Hashable.Type else { return nil }
+
+    var storageClass: AnyClass?
+    func build<Key: Hashable>(_: Key.Type) {
+        func buildValue<Value>(_: Value.Type) {
+            // Any capacity above zero allocates real storage; an empty dictionary would share the
+            // untyped empty singleton.
+            let dictionary = [Key: Value](minimumCapacity: 1)
+            storageClass = type(of: unsafeBitCast(dictionary, to: AnyObject.self))
+        }
+        _openExistential(valueMetatype, do: buildValue)
+    }
+    build(hashableKey)
+    guard let storageClass else { return nil }
+    return unsafeBitCast(storageClass, to: UnsafeRawPointer.self)
+}

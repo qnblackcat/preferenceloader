@@ -604,19 +604,6 @@ static void *PLFindSearchURLFallback(void) {
 	return NULL;
 }
 
-static void PLHookSearchURLResolver(void) {
-	void *fallback = PLFindSearchURLFallback();
-	if (!fallback) {
-		PLRootListNote(@"[search] URL fallback not found; Settings' search will not list entries");
-		return;
-	}
-#if __has_feature(ptrauth_calls)
-	fallback = ptrauth_sign_unauthenticated(fallback, ptrauth_key_function_pointer, 0);
-#endif
-	MSHookFunction(fallback, (void *)&PLSearchURLFallback, (void **)&PLOriginalSearchURLFallback);
-	PLRootListNote([NSString stringWithFormat:@"[search] URL fallback hooked at %p", fallback]);
-}
-
 // The router: an instance method taking the URL indirectly in x0 and self in x20. The other
 // argument registers are passed through untouched, in case a release adds parameters after the URL.
 typedef void (*PLURLRouterFn)(const void *url, void *a1, void *a2, void *a3,
@@ -627,6 +614,7 @@ static PLURLRouterFn PLOriginalURLRouter;
 __attribute__((swiftcall))
 static void PLURLRouter(const void *url, void *a1, void *a2, void *a3,
                         void *router __attribute__((swift_context))) {
+	// The URL value is a Swift Foundation.URL whose one stored word is the bridged NSURL.
 	NSURL *value = url ? *(__unsafe_unretained NSURL *const *)url : nil;
 	NSString *title = [value isKindOfClass:NSURL.class] ? PLRootListTweakTitleForURLString(value.absoluteString) : nil;
 	if (!title) {
@@ -673,17 +661,29 @@ static void *PLFindURLRouter(void) {
 	return selfKept && urlKept ? (void *)entry : NULL;
 }
 
-static void PLHookURLRouter(void) {
+static void *PLSignedFunction(void *code) {
+#if __has_feature(ptrauth_calls)
+	return ptrauth_sign_unauthenticated(code, ptrauth_key_function_pointer, 0);
+#else
+	return code;
+#endif
+}
+
+// Both functions or neither. Each is found by a pattern, and two independent patterns both
+// matching on a build is what says that build is laid out like 18.6. One alone is not trusted:
+// it may be an unrelated function that happens to fit, and hooking that with the wrong
+// signature is how a pattern turns into a crash.
+static void PLHookSettingsSearch(void) {
+	void *fallback = PLFindSearchURLFallback();
 	void *router = PLFindURLRouter();
-	if (!router) {
-		PLRootListNote(@"[search] URL router not found; tapping a search result will not open entries");
+	if (!fallback || !router || fallback == router) {
+		PLRootListNote([NSString stringWithFormat:@"[search] not hooked (URL fallback %p, URL router %p); "
+		                                          @"Settings' search will not list entries", fallback, router]);
 		return;
 	}
-#if __has_feature(ptrauth_calls)
-	router = ptrauth_sign_unauthenticated(router, ptrauth_key_function_pointer, 0);
-#endif
-	MSHookFunction(router, (void *)&PLURLRouter, (void **)&PLOriginalURLRouter);
-	PLRootListNote([NSString stringWithFormat:@"[search] URL router hooked at %p", router]);
+	MSHookFunction(PLSignedFunction(fallback), (void *)&PLSearchURLFallback, (void **)&PLOriginalSearchURLFallback);
+	MSHookFunction(PLSignedFunction(router), (void *)&PLURLRouter, (void **)&PLOriginalURLRouter);
+	PLRootListNote([NSString stringWithFormat:@"[search] URL fallback hooked at %p, URL router at %p", fallback, router]);
 }
 /* }}} */
 
@@ -725,8 +725,7 @@ static void PLHookURLRouter(void) {
 		if (swiftUISceneDelegate != Nil) {
 			%init(SearchResults, PLSwiftUISceneDelegate = swiftUISceneDelegate);
 		}
-		PLHookSearchURLResolver();
-		PLHookURLRouter();
+		PLHookSettingsSearch();
 		PLReopenRefusalWindowOnForeground();
 		PLRootListNote(@"root list injector installed");
 	}

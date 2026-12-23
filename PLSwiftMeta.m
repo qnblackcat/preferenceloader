@@ -1,5 +1,6 @@
 #import "PLSwiftMeta.h"
 #import <dlfcn.h>
+#import <objc/runtime.h>
 #import <ptrauth.h>
 
 // On arm64e the pointers inside Swift metadata are signed: the value witness table and the
@@ -180,6 +181,13 @@ int32_t PLSwiftStructOffsetOfField(const void *metadata, const char *name) {
         if (field && strcmp(field, name) == 0) return (int32_t)PLSwiftStructFieldOffset(metadata, i);
     }
     return -1;
+}
+
+BOOL PLSwiftDictionaryFieldMatches(const void *field, const void *keyType, const void *valueType) {
+    if (!field || !keyType || !valueType) return NO;
+    const void *storage = *(const void *const *)field;
+    const void *expected = PLSwiftDictionaryStorageClass(keyType, valueType);
+    return storage && expected && (__bridge const void *)object_getClass((__bridge id)storage) == expected;
 }
 
 int32_t PLSwiftClassOffsetOfField(const void *metadata, const char *name) {

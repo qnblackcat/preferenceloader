@@ -791,12 +791,18 @@ static void PLEnterInLookups(PLRootContext *ctx, const void *section, BOOL secti
                              const uint8_t *items, NSUInteger count) {
     const void *snapshotMeta = PLSwiftTypeByMangledName(kPLSnapshotType);
     if (!snapshotMeta) { PLRootLog(@"[inject] no snapshot type; lookups left as they are"); return; }
+    // Each table is used only when it holds exactly [identifier: model] for the types about to be
+    // stored; a release that changed either is left untouched rather than corrupted.
+    uint8_t *snapshot = (uint8_t *)ctx->snapshot;
     int32_t itemLookup = PLSwiftStructOffsetOfField(snapshotMeta, "itemIdentifierLookup");
     int32_t sectionLookup = PLSwiftStructOffsetOfField(snapshotMeta, "sectionIdentifierLookup");
-    uint8_t *snapshot = (uint8_t *)ctx->snapshot;
+    if (itemLookup >= 0 &&
+        !PLSwiftDictionaryFieldMatches(snapshot + itemLookup, ctx->itemIDMeta, ctx->itemMeta)) itemLookup = -1;
+    if (sectionLookup >= 0 &&
+        !PLSwiftDictionaryFieldMatches(snapshot + sectionLookup, ctx->sectionIDMeta, ctx->sectionMeta)) sectionLookup = -1;
 
     NSUInteger entered = 0;
-    if (itemLookup >= 0 && ctx->itemID >= 0 && ctx->itemIDMeta) {
+    if (itemLookup >= 0 && ctx->itemID >= 0) {
         for (NSUInteger i = 0; i < count; i++) {
             const uint8_t *item = items + i * ctx->itemStride;
             if (PLSwiftDictionarySetValue(snapshot + itemLookup, item + ctx->itemID, item,
@@ -804,7 +810,7 @@ static void PLEnterInLookups(PLRootContext *ctx, const void *section, BOOL secti
         }
     }
     BOOL sectionEntered = NO;
-    if (sectionHasOwnIdentity && sectionLookup >= 0 && ctx->sectionID >= 0 && ctx->sectionIDMeta) {
+    if (sectionHasOwnIdentity && sectionLookup >= 0 && ctx->sectionID >= 0) {
         sectionEntered = PLSwiftDictionarySetValue(snapshot + sectionLookup,
                                                    (const uint8_t *)section + ctx->sectionID,
                                                    section, ctx->sectionIDMeta, ctx->sectionMeta);

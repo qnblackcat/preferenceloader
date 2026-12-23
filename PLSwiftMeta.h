@@ -116,6 +116,12 @@ char *PLSwiftStringCopyUTF8(const void *pointer);
 // Implemented in PLSwiftDictionary.swift; see there for why it is not plain C.
 BOOL PLSwiftDictionarySetValue(void *dictionary, const void *key, const void *value,
                                const void *keyType, const void *valueType);
+// The storage class of a non-empty [keyType: valueType]. Implemented in the Swift file.
+const void *PLSwiftDictionaryStorageClass(const void *keyType, const void *valueType);
+
+// Whether the dictionary field at `field` holds exactly [keyType: valueType]: its storage object
+// is of the class that type uses. An empty dictionary cannot be told apart and answers NO.
+BOOL PLSwiftDictionaryFieldMatches(const void *field, const void *keyType, const void *valueType);
 
 #ifdef __cplusplus
 }
