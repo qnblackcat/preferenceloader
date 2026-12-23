@@ -65,6 +65,12 @@ uint32_t PLSwiftEnumTagNamed(const void *metadata, const char *caseName);
 void PLSwiftEnumProject(void *value, const void *metadata);
 void PLSwiftEnumInject(void *value, uint32_t tag, const void *metadata);
 
+// An Optional whose Wrapped type is `payloadMetadata`. IsNone asks the payload type's witnesses
+// whether the value is .none; MarkSome sets the discriminator to .some after a payload has been
+// written in place, which matters only where .none is kept outside the payload's own bytes.
+BOOL PLSwiftOptionalIsNone(const void *optional, const void *payloadMetadata);
+void PLSwiftOptionalMarkSome(void *optional, const void *payloadMetadata);
+
 // Copies a value of `metadata`'s type, honouring its retain/release semantics. The models hold
 // Strings and other references that a memcpy would not retain.
 void PLSwiftValueInitializeWithCopy(void *destination, const void *source, const void *metadata);
@@ -106,6 +112,10 @@ NSInteger PLSwiftBoolClosureSize(void);
 void PLSwiftStringInitialize(const char *cString, void *out);
 void PLSwiftStringAssign(void *pointer, const char *cString);
 char *PLSwiftStringCopyUTF8(const void *pointer);
+
+// Implemented in PLSwiftDictionary.swift; see there for why it is not plain C.
+BOOL PLSwiftDictionarySetValue(void *dictionary, const void *key, const void *value,
+                               const void *keyType, const void *valueType);
 
 #ifdef __cplusplus
 }

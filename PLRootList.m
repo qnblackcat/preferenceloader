@@ -78,6 +78,7 @@ static const char *const kPLLinkModelType    = "11SettingsApp28PrimarySettingsLi
 static const char *const kPLToggleModelType  = "11SettingsApp30PrimarySettingsListToggleModelV";
 static const char *const kPLToggleStateType  = "11SettingsApp30PrimarySettingsListToggleStateC";
 static const char *const kPLIconTypeType     = "11SettingsApp4IconV8IconTypeO";
+static const char *const kPLSnapshotType     = "11SettingsApp36PrimarySettingsListDataModelSnapshotV";
 
 // Tag of Icon.IconType.image(uiImage:), the first of its payload cases.
 enum { kPLIconImageTag = 0 };
@@ -776,6 +777,45 @@ static NSInteger PLSectionInsertIndex(PLRootContext *ctx) {
     return index;
 }
 
+// --- the snapshot's lookup tables ---------------------------------------------------------
+
+// Beside its section array the snapshot keeps two tables, identifier to section
+// (sectionIdentifierLookup) and identifier to row (itemIdentifierLookup), which Apple builds
+// together with the array. Settings' search resolves a result to a row identifier and then looks
+// the row up in the second table, hiding the result when it is missing ("... not found in
+// currentDataModel, hiding result"), so a row that is only in the array can never be found.
+//
+// Entered after the section is complete. The section only when it has an identity of its own:
+// one that kept the template's would replace the template's entry in the table.
+static void PLEnterInLookups(PLRootContext *ctx, const void *section, BOOL sectionHasOwnIdentity,
+                             const uint8_t *items, NSUInteger count) {
+    const void *snapshotMeta = PLSwiftTypeByMangledName(kPLSnapshotType);
+    if (!snapshotMeta) { PLRootLog(@"[inject] no snapshot type; lookups left as they are"); return; }
+    int32_t itemLookup = PLSwiftStructOffsetOfField(snapshotMeta, "itemIdentifierLookup");
+    int32_t sectionLookup = PLSwiftStructOffsetOfField(snapshotMeta, "sectionIdentifierLookup");
+    uint8_t *snapshot = (uint8_t *)ctx->snapshot;
+
+    NSUInteger entered = 0;
+    if (itemLookup >= 0 && ctx->itemID >= 0 && ctx->itemIDMeta) {
+        for (NSUInteger i = 0; i < count; i++) {
+            const uint8_t *item = items + i * ctx->itemStride;
+            if (PLSwiftDictionarySetValue(snapshot + itemLookup, item + ctx->itemID, item,
+                                          ctx->itemIDMeta, ctx->itemMeta)) entered++;
+        }
+    }
+    BOOL sectionEntered = NO;
+    if (sectionHasOwnIdentity && sectionLookup >= 0 && ctx->sectionID >= 0 && ctx->sectionIDMeta) {
+        sectionEntered = PLSwiftDictionarySetValue(snapshot + sectionLookup,
+                                                   (const uint8_t *)section + ctx->sectionID,
+                                                   section, ctx->sectionIDMeta, ctx->sectionMeta);
+    }
+    PLRootLog(@"[inject] lookups: %lu of %lu row(s), section %d (offsets %d / %d)",
+              (unsigned long)entered, (unsigned long)count, sectionEntered, itemLookup, sectionLookup);
+    // Read only by the log, which release builds compile out.
+    (void)entered;
+    (void)sectionEntered;
+}
+
 void PLRootListInjectTweakSection(void) {
     PLRootContext ctx;
     if (!PLResolve(&ctx)) { PLRootLog(@"[inject] model not reachable"); return; }
@@ -872,7 +912,8 @@ void PLRootListInjectTweakSection(void) {
 
     void *slot = (void *)(storage + PLSwiftArrayElementOffset() + (size_t)index * ctx.sectionStride);
     PLSwiftValueInitializeWithCopy(slot, templateSection, ctx.sectionMeta);
-    if (ctx.sectionID >= 0 && sectionTag != UINT32_MAX) {
+    BOOL ownIdentity = ctx.sectionID >= 0 && sectionTag != UINT32_MAX;
+    if (ownIdentity) {
         // The template's identifier is an empty case, so it holds nothing to release.
         void *identifier = (uint8_t *)slot + ctx.sectionID;
         memset(identifier, 0, PLSwiftTypeSize(ctx.sectionIDMeta));
@@ -894,6 +935,8 @@ void PLRootListInjectTweakSection(void) {
     *(NSInteger *)(storage + kPLArrayCountOffset) = ctx.sectionCount + 1;
     PLRootLog(@"[inject] section %td of %td holds %lu row(s)",
               index, capacity, (unsigned long)titles.count);
+
+    PLEnterInLookups(&ctx, slot, ownIdentity, itemBase, titles.count);
 }
 
 // When the app last came back to the foreground. Settings rewrites its selection on the way back
@@ -1442,6 +1485,8 @@ static uint8_t *PLSelectionField(PLRootContext *ctx) {
     return (uint8_t *)(__bridge void *)ctx->model + ivar_getOffset(ivar);
 }
 
+static NSString *PLTitleForItemID(PLRootContext *ctx, const void *identifier);
+
 // Reads the list's current selection and reports the tweak it names, or nil.
 static NSString *PLSelectedTweakTitle(PLRootContext *ctx) {
     const uint8_t *selection = PLSelectionField(ctx);
@@ -1453,6 +1498,13 @@ static NSString *PLSelectedTweakTitle(PLRootContext *ctx) {
         PLRootLog(@"[select] discriminator %u", selection[32]);
     }
     if (selection[32] == 0xff) return nil;
+    return PLTitleForItemID(ctx, selection);
+}
+
+// The tweak a PrimarySettingsListItemIdentifier value names, or nil when it is not one of ours.
+// Reads the selection and the rows alike.
+static NSString *PLTitleForItemID(PLRootContext *ctx, const void *identifier) {
+    if (!identifier || !ctx->itemIDMeta) return nil;
 
     // The identifier enum is a large multi-payload type -- 113 bytes on iOS 18, where a case ahead
     // of connectedHeadphone carries a wide struct -- so the buffer is sized from the stride the
@@ -1461,7 +1513,7 @@ static NSString *PLSelectedTweakTitle(PLRootContext *ctx) {
     size_t size = PLSwiftTypeSize(ctx->itemIDMeta);
     uint8_t copy[256];
     if (size == 0 || size > sizeof(copy)) return nil;
-    memcpy(copy, selection, size);
+    memcpy(copy, identifier, size);
     if (PLSwiftEnumTag(copy, ctx->itemIDMeta)
         != PLSwiftEnumTagNamed(ctx->itemIDMeta, kPLIdentifierCarrierCase)) return nil;
 
@@ -1478,3 +1530,233 @@ static NSString *PLSelectedTweakTitle(PLRootContext *ctx) {
     return nil;
 }
 
+// --- opening a row from a URL -------------------------------------------------------------
+//
+// A Spotlight result for an entry, and any prefs:root=<title> URL, reach Settings as a
+// continueUserActivity / openURLContexts on the scene delegate. Settings turns the root value
+// into one of its own row identifiers through a fixed table, finds no row for a tweak title in it,
+// and does nothing -- or shows the bare root list when the URL is what launched it.
+//
+// So the row is opened the way a tap opens it: through the list's collection view. Its delegate
+// is SwiftUI's list coordinator, and -collectionView:didSelectItemAtIndexPath: there writes the
+// selection with the observation SwiftUI needs to navigate. The push or detail fill that follows
+// is the same one a tap produces, and the Navigation hooks substitute the pane into it as usual.
+// The row has to be on screen first: the coordinator acts only on a cell it has realised.
+
+NSString *PLRootListTweakTitleForURLString(NSString *string) {
+    if (![string isKindOfClass:NSString.class]) return nil;
+    NSRange colon = [string rangeOfString:@":"];
+    if (colon.location == NSNotFound) return nil;
+    NSString *scheme = [string substringToIndex:colon.location].lowercaseString;
+    if (![scheme isEqualToString:@"prefs"] && ![scheme isEqualToString:@"app-prefs"]) return nil;
+    NSString *rest = [string substringFromIndex:NSMaxRange(colon)];
+    if (![rest.lowercaseString hasPrefix:@"root="]) return nil;
+    NSString *value = [rest substringFromIndex:5];
+
+    // The whole value first, since a title may itself contain '&'; then the value without a
+    // trailing &path=..., which is how Apple's own URLs name a page inside a root entry.
+    NSArray<NSString *> *titles = PLTweakTitles();
+    NSString *decoded = value.stringByRemovingPercentEncoding ?: value;
+    if ([titles containsObject:decoded]) return decoded;
+    NSRange ampersand = [value rangeOfString:@"&"];
+    if (ampersand.location != NSNotFound) {
+        NSString *head = [value substringToIndex:ampersand.location];
+        decoded = head.stringByRemovingPercentEncoding ?: head;
+        if ([titles containsObject:decoded]) return decoded;
+    }
+    return nil;
+}
+
+// Settings' search resolves each result's URL to a row identifier, through two fixed tables that
+// know nothing of a tweak's title; see PLHookSearchURLResolver in Tweak.xm for where this is
+// called from. When neither table answered, a prefs:root=<title> URL naming an entry is given the
+// identifier its injected row carries, so the search can find the row.
+//
+// Runs on whichever queue the search's completion handler is called on: it touches only the title
+// list, which is built once and never changes, and the type metadata, which the runtime caches.
+void PLRootListFillItemIdentifierForURL(void *result, id url) {
+    if (!result || ![url isKindOfClass:NSURL.class]) return;
+    const void *meta = PLSwiftTypeByMangledName(kPLItemIDType);
+    if (!meta) return;
+    // A real result is left alone. Asked through the type's witnesses, the way Settings checks
+    // it at the call site: on 18.6 this Optional marks none with 0xff in the tag byte (112), not
+    // in byte 32 as the selection field does, so no fixed byte is right for both.
+    if (!PLSwiftOptionalIsNone(result, meta)) return;
+
+    NSString *title = PLRootListTweakTitleForURLString(((NSURL *)url).absoluteString);
+    if (!title) return;
+
+    uint32_t tag = PLSwiftEnumTagNamed(meta, kPLIdentifierCarrierCase);
+    size_t size = PLSwiftTypeSize(meta);
+    if (tag == UINT32_MAX || size == 0) return;
+
+    // None holds no references, so the bytes are overwritten rather than destroyed first.
+    memset(result, 0, size);
+    PLSwiftStringInitialize(PLIdentityKeyForTitle(title).UTF8String, result);
+    PLSwiftEnumInject(result, tag, meta);
+    PLSwiftOptionalMarkSome(result, meta);
+    PLRootLog(@"[search] %@ resolved to the row of %@", ((NSURL *)url).absoluteString, title);
+}
+
+// The root list's collection view: the one whose delegate is the list coordinator specialised
+// on Settings' row identifier. Matched on that name rather than on position, so the search
+// results list, which is a collection view too, is never taken for it.
+static UICollectionView *PLFindRootCollectionView(UIView *view, int depth) {
+    if (!view || depth > 40) return nil;
+    if ([view isKindOfClass:UICollectionView.class]) {
+        id delegate = ((UICollectionView *)view).delegate;
+        if (delegate && [NSStringFromClass([delegate class]) containsString:@"PrimarySettingsListItemIdentifier"]) {
+            return (UICollectionView *)view;
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        UICollectionView *found = PLFindRootCollectionView(subview, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// The root list and the navigation stack it is the root of.
+//
+// Searched through the view controllers rather than the windows: while another page is pushed,
+// the root list's view is out of the window, and that is exactly when the stack has to be found
+// to get back to it. Returns nil when the list has not been built yet.
+static UICollectionView *PLFindRootListInController(UIViewController *controller, int depth,
+                                                    UINavigationController **navigation) {
+    if (!controller || depth > 30) return nil;
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        UIViewController *root = ((UINavigationController *)controller).viewControllers.firstObject;
+        UICollectionView *found = PLFindRootCollectionView(root.viewIfLoaded, 0);
+        if (found) {
+            *navigation = (UINavigationController *)controller;
+            return found;
+        }
+    }
+    UICollectionView *found = PLFindRootListInController(controller.presentedViewController, depth + 1, navigation);
+    if (found) return found;
+    for (UIViewController *child in controller.childViewControllers) {
+        found = PLFindRootListInController(child, depth + 1, navigation);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UICollectionView *PLRootCollectionView(UINavigationController **navigation) {
+    *navigation = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            UICollectionView *found = PLFindRootListInController(window.rootViewController, 0, navigation);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+// Where the row for `title` sits in the current snapshot, or nil while the section has not been
+// injected yet. `count` receives the number of rows in that section.
+static NSIndexPath *PLModelIndexPathForTitle(PLRootContext *ctx, NSString *title, NSInteger *count) {
+    if (ctx->itemID < 0 || !ctx->itemIDMeta) return nil;
+    for (NSInteger s = 0; s < ctx->sectionCount; s++) {
+        const void *section = PLSwiftArrayElement(ctx->snapshot, s, ctx->sectionStride);
+        if (!section) continue;
+        const void *items = (const uint8_t *)section + ctx->sectionItems;
+        NSInteger n = PLSwiftArrayCount(items);
+        for (NSInteger i = 0; i < n; i++) {
+            const void *item = PLSwiftArrayElement(items, i, ctx->itemStride);
+            if (!item) continue;
+            if ([PLTitleForItemID(ctx, (const uint8_t *)item + ctx->itemID) isEqualToString:title]) {
+                *count = n;
+                return [NSIndexPath indexPathForItem:i inSection:s];
+            }
+        }
+    }
+    return nil;
+}
+
+// One attempt. YES when finished -- opened, already open, or not openable -- and NO when the list
+// is not ready yet and the attempt should be repeated.
+static BOOL PLTryOpenTweak(NSString *title) {
+    UINavigationController *navigation = nil;
+    UICollectionView *list = PLRootCollectionView(&navigation);
+    if (!list) return NO;
+
+    // Already showing: on the pushed stack, or in the detail column of an expanded split view.
+    UIViewController *pane = PLPaneCache()[title];
+    if (pane && [navigation.viewControllers containsObject:pane]) {
+        if (navigation.topViewController != pane) [navigation popToViewController:pane animated:NO];
+        PLRootLog(@"[url] %@ is already open", title);
+        return YES;
+    }
+    UINavigationController *column = PLDetailColumn();
+    if (pane && column.viewControllers.firstObject == pane) {
+        if (column.viewControllers.count > 1) [column popToRootViewControllerAnimated:NO];
+        PLRootLog(@"[url] %@ is already in the detail column", title);
+        return YES;
+    }
+
+    // Another page is open on the stack the row pushes onto. Back to the list first, and the row is
+    // selected on the next attempt, once SwiftUI has caught up with the pop.
+    if (navigation.viewControllers.count > 1) {
+        PLRootLog(@"[url] returning to the root list before opening %@", title);
+        [navigation popToRootViewControllerAnimated:NO];
+        return NO;
+    }
+    if (!list.window) return NO;
+
+    PLRootContext ctx;
+    if (!PLResolve(&ctx)) return NO;
+    NSInteger rows = 0;
+    NSIndexPath *indexPath = PLModelIndexPathForTitle(&ctx, title, &rows);
+    if (!indexPath) return NO;
+
+    // The model and the collection view are only assumed to line up section for section; checked
+    // here, so a release where they do not selects nothing rather than someone else's row.
+    if (list.numberOfSections != ctx.sectionCount ||
+        [list numberOfItemsInSection:indexPath.section] != rows) {
+        return NO;
+    }
+
+    [list scrollToItemAtIndexPath:indexPath
+                 atScrollPosition:UICollectionViewScrollPositionCenteredVertically
+                         animated:NO];
+    [list layoutIfNeeded];
+
+    id<UICollectionViewDelegate> delegate = list.delegate;
+    if ([delegate respondsToSelector:@selector(collectionView:shouldSelectItemAtIndexPath:)] &&
+        ![delegate collectionView:list shouldSelectItemAtIndexPath:indexPath]) {
+        PLRootLog(@"[url] the list refused to select %@", title);
+        return YES;
+    }
+    [list selectItemAtIndexPath:indexPath animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+    if ([delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+        [delegate collectionView:list didSelectItemAtIndexPath:indexPath];
+    }
+    PLRootLog(@"[url] selected %@ at %ld.%ld", title, (long)indexPath.section, (long)indexPath.item);
+    return YES;
+}
+
+// A later request replaces one still waiting for the list.
+static NSUInteger gPLOpenGeneration = 0;
+static const NSInteger kPLOpenAttempts = 40;
+static const NSTimeInterval kPLOpenRetryInterval = 0.25;
+
+static void PLScheduleOpen(NSString *title, NSUInteger generation, NSInteger attempt, NSTimeInterval delay) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != gPLOpenGeneration) return;
+        if (PLTryOpenTweak(title)) return;
+        if (attempt + 1 >= kPLOpenAttempts) {
+            PLRootLog(@"[url] gave up opening %@", title);
+            return;
+        }
+        PLScheduleOpen(title, generation, attempt + 1, kPLOpenRetryInterval);
+    });
+}
+
+void PLRootListOpenTweak(NSString *title) {
+    if (!title.length) return;
+    PLRootLog(@"[url] request to open %@", title);
+    // Never inline: this is called from inside the scene delegate, and on a cold launch the list
+    // does not exist yet. A launch takes a few seconds at most, which the attempts cover.
+    PLScheduleOpen(title, ++gPLOpenGeneration, 0, 0);
+}

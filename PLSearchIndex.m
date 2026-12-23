@@ -26,6 +26,27 @@
 - (id)_rankingHintScoreForURL:(id)url;
 @end
 
+@protocol PLSearchableAttributesLike <NSObject>
+@property (nonatomic, copy) NSString *thumbnailBundleID;
+@end
+
+@protocol PLCSSearchableItemLike <NSObject>
+@property (nonatomic, retain) id<PLSearchableAttributesLike> attributeSet;
+@end
+
+// Settings' own search on iOS 18 drops every result it cannot find an icon for, and a root value
+// it does not know -- a tweak's title -- gives it none: the log reads "Could not determine icon
+// type". An attribute set that names a bundle is the first thing it tries, so naming Settings
+// itself keeps the result and shows Settings' icon next to it. Spotlight is not affected: it
+// already draws Settings' icon for these items.
+static void PLGiveSearchableItemAnIcon(id<PLCSSearchableItemLike> searchable) {
+    if (![searchable respondsToSelector:@selector(attributeSet)]) return;
+    id<PLSearchableAttributesLike> attributes = searchable.attributeSet;
+    if (![attributes respondsToSelector:@selector(setThumbnailBundleID:)]) return;
+    if (attributes.thumbnailBundleID.length) return;
+    attributes.thumbnailBundleID = @"com.apple.Preferences";
+}
+
 void PLIndexEntriesForSearch(NSArray<NSDictionary<NSString *, NSString *> *> *entries) {
     Class indexerClass = NSClassFromString(@"PSCoreSpotlightIndexer");
     Class itemClass = NSClassFromString(@"PSSearchableItem");
@@ -55,7 +76,9 @@ void PLIndexEntriesForSearch(NSArray<NSDictionary<NSString *, NSString *> *> *en
         item.rankingHint = [indexer _rankingHintScoreForURL:url];
         item.classIdentifier = [indexer searchableFirstPartyItemClassIdentifier];
         id searchable = [item toCSSearchableItem];
-        if (searchable) [items addObject:searchable];
+        if (!searchable) continue;
+        PLGiveSearchableItemAnIcon(searchable);
+        [items addObject:searchable];
     }
     if (!items.count) return;
 

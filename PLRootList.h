@@ -71,6 +71,21 @@ UIScrollView *PLRootListRootScrollView(void);
 // afterwards the selection is put back rather than followed.
 void PLRootListNoteForeground(void);
 
+// The entry a prefs:root=<title> URL (or App-prefs:) names, or nil when the root value is not the
+// title of an installed entry. A trailing &path=... is tolerated.
+NSString *PLRootListTweakTitleForURLString(NSString *string);
+
+// Writes the row identifier of the entry a prefs:root=<title> URL names into `result`, an
+// Optional<PrimarySettingsListItemIdentifier> that Settings left as none. Does nothing when
+// `result` already holds a value or the URL names no entry. Safe off the main thread.
+void PLRootListFillItemIdentifierForURL(void *result, id url);
+
+// Opens the entry's pane as if its row had been tapped: back to the root list if another page is
+// open, then the row is scrolled into view and selected. Retried for a few seconds while the list
+// or the injected section is not there yet, which is the case when the URL launched Settings.
+// Main thread only.
+void PLRootListOpenTweak(NSString *title);
+
 // Appends a line to the tweak's log. DEBUG builds only: NSLog is not readable from a shell on
 // the device, so PLRootLog also writes to /var/mobile/pl/rootlist.log. In release builds this
 // expands to nothing, which drops the arguments at each call site as well.

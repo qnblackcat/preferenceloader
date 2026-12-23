@@ -2,6 +2,9 @@
 #import <substrate.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
+#import <ptrauth.h>
 // jbroot(): see the note in prefs.xm. Resolves the install prefix at runtime, so the same build
 // works on rootful, rootless and roothide.
 #import <roothide.h>
@@ -407,6 +410,283 @@ static BOOL PLIsSwiftUIObject(id object) {
 %end
 /* }}} */
 
+/* {{{ Search results (iOS 18+)
+   A Spotlight result for an entry arrives as a com.apple.corespotlightitem activity whose identifier
+   is the indexed URL, prefs:root=<title> (see PLSearchIndex.h); a prefs:root=<title> link from
+   anywhere else arrives as an openURLContexts. Settings maps the root value through a table of its
+   own rows, finds no tweak there and ignores the request, so the entry is opened here instead. The
+   scene delegate is SwiftUI's own AppSceneDelegate; anything not naming an installed entry goes to
+   it untouched. */
+%group SearchResults
+
+// CSSearchableItemActionType and CSSearchableItemActivityIdentifier, spelled out so CoreSpotlight
+// does not have to be linked.
+static NSString *const kPLSpotlightActivityType = @"com.apple.corespotlightitem";
+static NSString *const kPLSpotlightIdentifierKey = @"kCSSearchableItemActivityIdentifier";
+
+static NSString *PLTweakTitleForActivity(NSUserActivity *activity) {
+	if (![activity.activityType isEqualToString:kPLSpotlightActivityType]) return nil;
+	return PLRootListTweakTitleForURLString(activity.userInfo[kPLSpotlightIdentifierKey]);
+}
+
+static NSString *PLTweakTitleForURLContexts(NSSet<UIOpenURLContext *> *contexts) {
+	for (UIOpenURLContext *context in contexts) {
+		NSString *title = PLRootListTweakTitleForURLString(context.URL.absoluteString);
+		if (title) return title;
+	}
+	return nil;
+}
+
+%hook PLSwiftUISceneDelegate
+
+// A result tapped while Settings is not running launches it with the request in the options.
+// Settings is let come up as it would, and the entry is opened once the list is there.
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+	%orig;
+	NSString *title = PLTweakTitleForURLContexts(options.URLContexts);
+	for (NSUserActivity *activity in options.userActivities) {
+		if (title) break;
+		title = PLTweakTitleForActivity(activity);
+	}
+	if (title) PLRootListOpenTweak(title);
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+	NSString *title = PLTweakTitleForURLContexts(contexts);
+	if (!title) {
+		%orig;
+		return;
+	}
+	PLRootListOpenTweak(title);
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)activity {
+	NSString *title = PLTweakTitleForActivity(activity);
+	if (!title) {
+		%orig;
+		return;
+	}
+	PLRootListOpenTweak(title);
+}
+
+%end
+
+%end
+/* }}} */
+
+/* {{{ Settings' own search (iOS 18+)
+   Settings keeps a search of its own above the root list, and turns each result's URL --
+   prefs:root=<title> for an entry -- into a row identifier before showing it. It tries two fixed
+   tables, the root/path query and then the URL fragment, and drops the result when neither knows
+   the value ("Could not resolve primarySettingsListItemIdentifier"). A tweak's title is in neither,
+   so the second lookup is wrapped: when it too comes back empty, the identifier of the entry's
+   injected row is filled in (PLRootListFillItemIdentifierForURL).
+
+   Both functions are internal to SettingsApp and stripped, so there is no symbol to name. The
+   second one is found by its single call site, next to the log message above. That is also why
+   this is not a %hookf: the function uses Swift's calling convention -- the URL arrives in x20 and
+   the result is written through x8 -- which a %hookf replacement cannot declare. If the code
+   around the message no longer has the expected shape, nothing is hooked and search behaves as it
+   did before.
+
+   Tapping a result does not go through the scene delegate: the search hands the result's URL
+   straight to Settings' own URL router, which finds no route for a tweak's title and drops it
+   ("Route provider ... discarded url"). The router is wrapped too, and a URL naming an entry is
+   opened the way a link to it is (PLRootListOpenTweak) instead of being routed. */
+
+typedef void (*PLSearchURLResolverFn)(void *result __attribute__((swift_indirect_result)),
+                                      const void *url __attribute__((swift_context)))
+	__attribute__((swiftcall));
+static PLSearchURLResolverFn PLOriginalSearchURLFallback;
+
+// The URL value is a Swift Foundation.URL, passed indirectly: x20 points at it, and its one stored
+// word is the bridged NSURL.
+__attribute__((swiftcall))
+static void PLSearchURLFallback(void *result __attribute__((swift_indirect_result)),
+                                const void *url __attribute__((swift_context))) {
+	PLOriginalSearchURLFallback(result, url);
+	if (url) PLRootListFillItemIdentifierForURL(result, *(__unsafe_unretained id const *)url);
+}
+
+enum { kPLSearchScanWindow = 512 };  // instructions searched back from the message
+
+static inline BOOL PLIsBL(uint32_t insn) { return (insn & 0xFC000000) == 0x94000000; }
+
+static inline const uint32_t *PLBLTarget(const uint32_t *at) {
+	int32_t imm26 = (int32_t)(*at << 6) >> 6;
+	return at + imm26;
+}
+
+// `mov xd, xm`, the ORR alias. Returns the destination register, or -1.
+static inline int PLMovDestination(uint32_t insn) {
+	return (insn & 0xFFE0FFE0) == 0xAA0003E0 ? (int)(insn & 0x1F) : -1;
+}
+
+// The first instruction loading the message's address: an ADRP and an ADD on the same register.
+static const uint32_t *PLFindAddressLoad(const uint32_t *code, size_t count, uintptr_t target) {
+	for (size_t i = 0; i + 1 < count; i++) {
+		uint32_t adrp = code[i];
+		if ((adrp & 0x9F000000) != 0x90000000) continue;
+		int64_t pages = (int64_t)((((adrp >> 5) & 0x7FFFF) << 2) | ((adrp >> 29) & 0x3));
+		if (pages & (1 << 20)) pages -= (1 << 21);
+		uintptr_t page = ((uintptr_t)&code[i] & ~(uintptr_t)0xFFF) + (uintptr_t)(pages << 12);
+		if (page != (target & ~(uintptr_t)0xFFF)) continue;
+		uint32_t add = code[i + 1];
+		if ((add & 0xFFC00000) != 0x91000000) continue;  // ADD Xd, Xn, #imm12, unshifted
+		if (((add >> 5) & 0x1F) != (adrp & 0x1F)) continue;
+		if (page + ((add >> 10) & 0xFFF) == target) return &code[i];
+	}
+	return NULL;
+}
+
+// Walking back from the message, the call site reads, on 18.6:
+//
+//     mov  x8, <result>          mov  x20, <url>          bl   <first table>
+//     ...  cmp w0, #1 ; b.ne     (the result is checked for none)
+//     mov  x8, <result>          bl   <fallback>
+//
+// with x20 still holding the URL. Each part is checked, so an unrelated call is not taken for it.
+// Settings' code, and the first instruction loading the address of one of its log messages.
+typedef struct {
+	const uint32_t *code;
+	size_t count;
+	const uint32_t *load;
+} PLMessageSite;
+
+static BOOL PLFindMessageSite(const char *message, PLMessageSite *site) {
+	const struct mach_header_64 *image = NULL;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+		if (name && strstr(name, "/Preferences.app/Preferences")) {
+			image = (const struct mach_header_64 *)_dyld_get_image_header(i);
+			break;
+		}
+	}
+	if (!image) return NO;
+
+	unsigned long textSize = 0, logSize = 0;
+	const uint32_t *code = (const uint32_t *)getsectiondata(image, "__TEXT", "__text", &textSize);
+	const char *logs = (const char *)getsectiondata(image, "__TEXT", "__oslogstring", &logSize);
+	if (!code || !logs) return NO;
+	const char *found = (const char *)memmem(logs, logSize, message, strlen(message));
+	if (!found) return NO;
+
+	site->code = code;
+	site->count = textSize / sizeof(uint32_t);
+	site->load = PLFindAddressLoad(code, site->count, (uintptr_t)found);
+	return site->load != NULL;
+}
+
+static void *PLFindSearchURLFallback(void) {
+	PLMessageSite site;
+	if (!PLFindMessageSite("Could not resolve primarySettingsListItemIdentifier for '", &site)) return NULL;
+	const uint32_t *code = site.code, *load = site.load;
+	size_t count = site.count;
+
+	const uint32_t *end = code + count;
+	const uint32_t *lowest = load - code > kPLSearchScanWindow ? load - kPLSearchScanWindow : code + 2;
+	for (const uint32_t *second = load - 1; second >= lowest + 32; second--) {
+		if (!PLIsBL(*second) || PLMovDestination(second[-1]) != 8) continue;
+		for (const uint32_t *first = second - 1; first >= second - 32; first--) {
+			if (!PLIsBL(*first)) continue;
+			if (PLMovDestination(first[-1]) != 20 || PLMovDestination(first[-2]) != 8) continue;
+			BOOL checked = NO, urlKept = YES;
+			for (const uint32_t *at = first + 1; at < second; at++) {
+				if (*at == 0x7100041F && (at[1] & 0xFF00001F) == 0x54000001) checked = YES;  // cmp w0, #1 ; b.ne
+				if (PLMovDestination(*at) == 20) urlKept = NO;
+			}
+			const uint32_t *fallback = PLBLTarget(second), *table = PLBLTarget(first);
+			if (!checked || !urlKept || fallback == table) continue;
+			if (fallback < code || fallback >= end) continue;
+			return (void *)fallback;
+		}
+	}
+	return NULL;
+}
+
+static void PLHookSearchURLResolver(void) {
+	void *fallback = PLFindSearchURLFallback();
+	if (!fallback) {
+		PLRootListNote(@"[search] URL fallback not found; Settings' search will not list entries");
+		return;
+	}
+#if __has_feature(ptrauth_calls)
+	fallback = ptrauth_sign_unauthenticated(fallback, ptrauth_key_function_pointer, 0);
+#endif
+	MSHookFunction(fallback, (void *)&PLSearchURLFallback, (void **)&PLOriginalSearchURLFallback);
+	PLRootListNote([NSString stringWithFormat:@"[search] URL fallback hooked at %p", fallback]);
+}
+
+// The router: an instance method taking the URL indirectly in x0 and self in x20. The other
+// argument registers are passed through untouched, in case a release adds parameters after the URL.
+typedef void (*PLURLRouterFn)(const void *url, void *a1, void *a2, void *a3,
+                              void *router __attribute__((swift_context)))
+	__attribute__((swiftcall));
+static PLURLRouterFn PLOriginalURLRouter;
+
+__attribute__((swiftcall))
+static void PLURLRouter(const void *url, void *a1, void *a2, void *a3,
+                        void *router __attribute__((swift_context))) {
+	NSURL *value = url ? *(__unsafe_unretained NSURL *const *)url : nil;
+	NSString *title = [value isKindOfClass:NSURL.class] ? PLRootListTweakTitleForURLString(value.absoluteString) : nil;
+	if (!title) {
+		PLOriginalURLRouter(url, a1, a2, a3, router);
+		return;
+	}
+	PLRootListNote([NSString stringWithFormat:@"[search] routing %@ to its entry", value.absoluteString]);
+	PLRootListOpenTweak(title);
+}
+
+enum { kPLRouterScanWindow = 2048 };  // instructions searched back from the message for the entry
+
+static inline BOOL PLIsPACIBSP(uint32_t insn) { return insn == 0xD503237F; }
+
+// The router logs "Start (...) url: ..." near its top and "No route provider found for url ..."
+// further down; the entry is the PACIBSP opening the function that holds both. On 18.6 the
+// prologue moves self (x20) and the URL (x0) into callee-saved registers before its first call,
+// and that is checked too, so an async function or another convention is left alone.
+static void *PLFindURLRouter(void) {
+	PLMessageSite start, missing;
+	if (!PLFindMessageSite("Start (%s.%s) url: '", &start)) return NULL;
+	if (!PLFindMessageSite("No route provider found for url '", &missing)) return NULL;
+	if (missing.load <= start.load) return NULL;
+
+	const uint32_t *lowest = start.load - start.code > kPLRouterScanWindow ? start.load - kPLRouterScanWindow : start.code;
+	const uint32_t *entry = NULL;
+	for (const uint32_t *at = start.load; at >= lowest; at--) {
+		if (PLIsPACIBSP(*at)) {
+			entry = at;
+			break;
+		}
+	}
+	if (!entry) return NULL;
+	for (const uint32_t *at = start.load; at < missing.load; at++) {
+		if (PLIsPACIBSP(*at)) return NULL;  // the second message is in another function
+	}
+
+	BOOL selfKept = NO, urlKept = NO;
+	for (const uint32_t *at = entry + 1; at < entry + 24 && !PLIsBL(*at); at++) {
+		if ((*at & 0xFFFFFFE0) == 0xAA1403E0) selfKept = YES;  // mov xd, x20
+		if ((*at & 0xFFFFFFE0) == 0xAA0003E0) urlKept = YES;   // mov xd, x0
+		if (*at == 0xB24403BD) return NULL;                     // orr x29, x29, #(1 << 60): async frame
+	}
+	return selfKept && urlKept ? (void *)entry : NULL;
+}
+
+static void PLHookURLRouter(void) {
+	void *router = PLFindURLRouter();
+	if (!router) {
+		PLRootListNote(@"[search] URL router not found; tapping a search result will not open entries");
+		return;
+	}
+#if __has_feature(ptrauth_calls)
+	router = ptrauth_sign_unauthenticated(router, ptrauth_key_function_pointer, 0);
+#endif
+	MSHookFunction(router, (void *)&PLURLRouter, (void **)&PLOriginalURLRouter);
+	PLRootListNote([NSString stringWithFormat:@"[search] URL router hooked at %p", router]);
+}
+/* }}} */
+
 %ctor {
 	PLCrashLogInstall();
 	PLRootListNote([NSString stringWithFormat:@"ctor in %@", NSBundle.mainBundle.bundleIdentifier]);
@@ -440,6 +720,13 @@ static BOOL PLIsSwiftUIObject(id object) {
 		}
 		PLRootListNote([NSString stringWithFormat:@"SwiftUI navigation class %@",
 		               swiftUINavigation ? @"found" : @"missing"]);
+		// Without it, search results go back to opening the bare root list, as before.
+		Class swiftUISceneDelegate = objc_getClass("SwiftUI.AppSceneDelegate");
+		if (swiftUISceneDelegate != Nil) {
+			%init(SearchResults, PLSwiftUISceneDelegate = swiftUISceneDelegate);
+		}
+		PLHookSearchURLResolver();
+		PLHookURLRouter();
 		PLReopenRefusalWindowOnForeground();
 		PLRootListNote(@"root list injector installed");
 	}

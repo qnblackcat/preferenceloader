@@ -29,6 +29,7 @@
 enum { kPLArrayCount = 16, kPLArrayCapacity = 24, kPLArrayElements = 32 };
 
 enum { kPLVWTDestroy = 8, kPLVWTInitializeWithCopy = 16,
+       kPLVWTGetEnumTagSinglePayload = 48, kPLVWTStoreEnumTagSinglePayload = 56,
        kPLVWTSize = 64, kPLVWTStride = 72,
        kPLVWTGetEnumTag = 88, kPLVWTProjectEnumData = 96, kPLVWTInjectEnumTag = 104 };
 
@@ -57,6 +58,8 @@ typedef unsigned (*PLGetEnumTagFn)(const void *, const void *);
 typedef void (*PLProjectEnumFn)(void *, const void *);
 typedef void (*PLInjectEnumFn)(void *, unsigned, const void *);
 typedef void *(*PLCopyFn)(void *, const void *, const void *);
+typedef unsigned (*PLGetSinglePayloadTagFn)(const void *, unsigned, const void *);
+typedef void (*PLStoreSinglePayloadTagFn)(void *, unsigned, unsigned, const void *);
 typedef void *(*PLAllocObjectFn)(const void *, size_t, size_t);
 
 // Relative pointers are 32-bit signed displacements from their own address. A set low bit marks
@@ -296,6 +299,21 @@ void PLSwiftEnumProject(void *value, const void *metadata) {
 void PLSwiftEnumInject(void *value, uint32_t tag, const void *metadata) {
     PLInjectEnumFn fn = (PLInjectEnumFn)PLWitness(metadata, kPLVWTInjectEnumTag);
     if (fn) fn(value, tag, metadata);
+}
+
+// Optional<T> is a single-payload enum over T with one empty case, so the payload type's own
+// witnesses answer for it: tag 0 is .some, 1 is .none. Where .none is kept -- spare bits, an
+// unused tag value, an extra byte -- is T's business, which is why it is asked rather than read.
+BOOL PLSwiftOptionalIsNone(const void *optional, const void *payloadMetadata) {
+    PLGetSinglePayloadTagFn fn =
+        (PLGetSinglePayloadTagFn)PLWitness(payloadMetadata, kPLVWTGetEnumTagSinglePayload);
+    return fn && optional && fn(optional, 1, payloadMetadata) != 0;
+}
+
+void PLSwiftOptionalMarkSome(void *optional, const void *payloadMetadata) {
+    PLStoreSinglePayloadTagFn fn =
+        (PLStoreSinglePayloadTagFn)PLWitness(payloadMetadata, kPLVWTStoreEnumTagSinglePayload);
+    if (fn && optional) fn(optional, 0, 1, payloadMetadata);
 }
 
 // Tags number the payload cases first, then the empty ones, each group in declaration order.
