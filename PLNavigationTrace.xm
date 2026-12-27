@@ -68,7 +68,7 @@ static void PLWatchScrollOffset(void) {
 %ctor {
 	// The same gate the navigation hooks in Tweak.xm use: only the SwiftUI root list is worth
 	// tracing.
-	if (objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
+	if (objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate") || PLRootListUsesSidebarModel()) {
 		%init(Trace);
 		PLWatchScrollOffset();
 	}

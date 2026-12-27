@@ -15,6 +15,14 @@
 extern "C" {
 #endif
 
+// Whether this Settings has the iOS 27 root list, whose models live in the SettingsHost framework.
+// NO on every earlier release.
+BOOL PLRootListUsesSidebarModel(void);
+
+// The image (an IFImage) for a row whose icon names this bundle identifier, or nil when the
+// identifier is not one the tweak gave out. iOS 27 only; safe off the main thread.
+id PLRootListIconForBundleIdentifier(NSString *identifier);
+
 // Installs a runloop observer that appends the section to each snapshot Apple publishes.
 //
 // The model is rebuilt several times while Settings launches, and every rebuild is published

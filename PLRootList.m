@@ -66,28 +66,109 @@ static void PLRootLog(NSString *fmt, ...) {
 #define PLRootLog(...)
 #endif
 
-// Mangled Swift type names, minus the "$s" prefix. The leading digits are identifier lengths,
-// so a rename in a future release makes the lookup fail outright rather than resolve to
-// something else.
-static const char *const kPLSectionModelType = "11SettingsApp31PrimarySettingsListSectionModelV";
-static const char *const kPLItemModelType    = "11SettingsApp28PrimarySettingsListItemModelV";
-static const char *const kPLSectionIDType    = "11SettingsApp36PrimarySettingsListSectionIdentifierO";
-static const char *const kPLItemIDType       = "11SettingsApp33PrimarySettingsListItemIdentifierO";
-static const char *const kPLItemViewType     = "11SettingsApp31PrimarySettingsListItemViewTypeO";
-static const char *const kPLLinkModelType    = "11SettingsApp28PrimarySettingsListLinkModelV";
-static const char *const kPLToggleModelType  = "11SettingsApp30PrimarySettingsListToggleModelV";
-static const char *const kPLToggleStateType  = "11SettingsApp30PrimarySettingsListToggleStateC";
-static const char *const kPLIconTypeType     = "11SettingsApp4IconV8IconTypeO";
-static const char *const kPLSnapshotType     = "11SettingsApp36PrimarySettingsListDataModelSnapshotV";
+// The names the root list goes by. The leading digits of a mangled name (written without its "$s"
+// prefix) are identifier lengths, so a rename in a future release makes the lookup fail outright
+// rather than resolve to something else.
+//
+// iOS 27 moved the list's models out of SettingsApp into the SettingsHost framework, where they are
+// generic over the app's identifier enums, and renamed some fields on the way. What they are made
+// of is otherwise the same, so one set of code serves both and only the names differ.
+typedef struct {
+    BOOL sidebar;                // the iOS 27 list
+
+    const char *listClass;       // the object holding the list
+    const char *snapshotField;   // the property of it holding the snapshot
+
+    const char *sectionModel;
+    const char *itemModel;
+    const char *sectionID;
+    const char *itemID;
+    const char *viewType;
+    const char *linkModel;
+    const char *toggleModel;
+    const char *toggleState;
+    const char *icon;            // what a row's icon field holds
+    const char *iconType;        // the enum saying where the image comes from
+    const char *snapshot;
+    const char *selection;       // the class holding the selection, where it is one of its own
+
+    const char *viewTypeField;   // on the item model
+    const char *linkCase;        // of the view type
+    const char *titleField;      // on the link and toggle models
+
+    const char *listDelegate;    // part of the collection view delegate's class name
+} PLRootNames;
+
+static const PLRootNames kPLPrimaryNames = {
+    .sidebar       = NO,
+    .listClass     = "_TtC11SettingsApp24PrimarySettingsListModel",
+    .snapshotField = "_cachedDataModel",
+    .sectionModel  = "11SettingsApp31PrimarySettingsListSectionModelV",
+    .itemModel     = "11SettingsApp28PrimarySettingsListItemModelV",
+    .sectionID     = "11SettingsApp36PrimarySettingsListSectionIdentifierO",
+    .itemID        = "11SettingsApp33PrimarySettingsListItemIdentifierO",
+    .viewType      = "11SettingsApp31PrimarySettingsListItemViewTypeO",
+    .linkModel     = "11SettingsApp28PrimarySettingsListLinkModelV",
+    .toggleModel   = "11SettingsApp30PrimarySettingsListToggleModelV",
+    .toggleState   = "11SettingsApp30PrimarySettingsListToggleStateC",
+    // The icon type is the first thing in the icon and the only part written here.
+    .icon          = "11SettingsApp4IconV8IconTypeO",
+    .iconType      = "11SettingsApp4IconV8IconTypeO",
+    .snapshot      = "11SettingsApp36PrimarySettingsListDataModelSnapshotV",
+    .selection     = NULL,
+    .viewTypeField = "viewType",
+    .linkCase      = "link",
+    .titleField    = "primaryText",
+    .listDelegate  = "PrimarySettingsListItemIdentifier",
+};
+
+#define PL_SIDEBAR_SECTION_ID "11SettingsApp36SettingsSidebarListSectionIdentifierO"
+#define PL_SIDEBAR_ITEM_ID    "11SettingsApp33SettingsSidebarListItemIdentifierO"
+
+static const PLRootNames kPLSidebarNames = {
+    .sidebar       = YES,
+    .listClass     = "_TtC11SettingsApp24SettingsSidebarListState",
+    .snapshotField = "_cachedSnapshot",
+    .sectionModel  = "12SettingsHost24SettingsListSectionModelVy" PL_SIDEBAR_SECTION_ID PL_SIDEBAR_ITEM_ID "G",
+    .itemModel     = "12SettingsHost21SettingsListItemModelVy" PL_SIDEBAR_ITEM_ID "G",
+    .sectionID     = PL_SIDEBAR_SECTION_ID,
+    .itemID        = PL_SIDEBAR_ITEM_ID,
+    .viewType      = "12SettingsHost24SettingsListItemViewTypeO",
+    .linkModel     = "12SettingsHost22SettingsListLabelModelV",
+    .toggleModel   = "12SettingsHost23SettingsListToggleModelV",
+    .toggleState   = "12SettingsHost23SettingsListToggleModelV11ToggleStateC",
+    .icon          = "12SettingsHost26SettingsIconRepresentationV",
+    .iconType      = "12SettingsHost26SettingsIconRepresentationV8IconTypeO",
+    .snapshot      = "12SettingsHost27SettingsListContentSnapshotVy" PL_SIDEBAR_SECTION_ID PL_SIDEBAR_ITEM_ID "G",
+    .selection     = "12SettingsHost26SettingsListSelectionStateCy" PL_SIDEBAR_ITEM_ID "G",
+    .viewTypeField = "type",
+    .linkCase      = "label",
+    .titleField    = "text",
+    .listDelegate  = "SettingsSidebarListItemIdentifier",
+};
+
+// Settled by which classes the app has rather than by a version number.
+static const PLRootNames *PLNames(void) {
+    static const PLRootNames *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        BOOL sidebar = !objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate") &&
+                       objc_getClass(kPLSidebarNames.listClass) != Nil;
+        names = sidebar ? &kPLSidebarNames : &kPLPrimaryNames;
+    });
+    return names;
+}
+
+BOOL PLRootListUsesSidebarModel(void) {
+    return PLNames()->sidebar;
+}
 
 // Tag of Icon.IconType.image(uiImage:), the first of its payload cases.
 enum { kPLIconImageTag = 0 };
 
-// The case of PrimarySettingsListItemViewType that carries a switch. Resolved by name like every
-// other case, because the positions move between releases.
+// The case of the view type that carries a switch. Resolved by name like every other case, because
+// the positions move between releases.
 static const char *const kPLToggleCase = "toggle";
-
-static NSString *const kPLListModelClass = @"_TtC11SettingsApp24PrimarySettingsListModel";
 
 // The count field inside a native Swift array buffer, after its object header.
 enum { kPLArrayCountOffset = 16 };
@@ -104,6 +185,8 @@ typedef struct {
     const void *linkMeta;
     const void *toggleMeta;
     const void *toggleStateMeta;
+    const void *iconMeta;
+    const void *iconTypeMeta;
 
     size_t sectionStride;
     size_t itemStride;
@@ -115,6 +198,7 @@ typedef struct {
     int32_t itemViewType;
     int32_t linkTitle;
     int32_t linkIcon;
+    int32_t iconType;       // the icon type inside an icon
 
     // The toggle row: the case, the model it carries, and the three stored properties of the
     // observable object that drives it. All -1 / UINT32_MAX when this release has no such row,
@@ -129,20 +213,61 @@ typedef struct {
 
     const void *snapshot;   // the section array field inside _cachedDataModel
     NSInteger sectionCount;
+    int32_t snapshotOffset;
     __unsafe_unretained id model;
 } PLRootContext;
 
+// The iOS 27 list object, or nil while there is none with a snapshot in it.
+//
+// Looked for from launch on, earlier than on iOS 18, so an instance is taken only once it has
+// content: SwiftUI may build a state object it then throws away. It is retained for the same
+// reason; the one in use lives as long as the scene anyway.
+static id PLFindSidebarModel(Class listClass, int32_t snapshotOffset) {
+    // Every turn while the list is being put together, seldom once that has clearly not worked:
+    // the walk is too expensive to repeat for as long as Settings is open.
+    static NSUInteger misses = 0;
+    static CFTimeInterval nextTry = 0;
+    if (misses > 200 && CACurrentMediaTime() < nextTry) return nil;
+
+    __unsafe_unretained id instances[8];
+    NSUInteger found = PLHeapFindInstances(listClass, instances, 8);
+    for (NSUInteger i = 0; i < found; i++) {
+        if (PLSwiftArrayCount((uint8_t *)(void *)instances[i] + snapshotOffset) > 0) {
+            PLRootLog(@"[resolve] sidebar list %p, one of %lu, after %lu miss(es)",
+                      (void *)instances[i], (unsigned long)found, (unsigned long)misses);
+            return [instances[i] retain];
+        }
+    }
+    misses++;
+    nextTry = CACurrentMediaTime() + 1.0;
+    return nil;
+}
+
 static BOOL PLResolve(PLRootContext *ctx) {
+    const PLRootNames *names = PLNames();
+
+    // Naming the generic iOS 27 types costs too much to do on every runloop turn. Nothing but the
+    // snapshot changes once the list has been found. Main thread only, like everything that
+    // resolves the list.
+    static PLRootContext sSidebar;
+    if (names->sidebar && sSidebar.model) {
+        *ctx = sSidebar;
+        ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
+        return ctx->sectionCount > 0;
+    }
+
     memset(ctx, 0, sizeof(*ctx));
 
-    ctx->sectionMeta   = PLSwiftTypeByMangledName(kPLSectionModelType);
-    ctx->itemMeta      = PLSwiftTypeByMangledName(kPLItemModelType);
-    ctx->sectionIDMeta = PLSwiftTypeByMangledName(kPLSectionIDType);
-    ctx->itemIDMeta    = PLSwiftTypeByMangledName(kPLItemIDType);
-    ctx->viewTypeMeta  = PLSwiftTypeByMangledName(kPLItemViewType);
-    ctx->linkMeta      = PLSwiftTypeByMangledName(kPLLinkModelType);
-    ctx->toggleMeta      = PLSwiftTypeByMangledName(kPLToggleModelType);
-    ctx->toggleStateMeta = PLSwiftTypeByMangledName(kPLToggleStateType);
+    ctx->sectionMeta   = PLSwiftTypeByMangledName(names->sectionModel);
+    ctx->itemMeta      = PLSwiftTypeByMangledName(names->itemModel);
+    ctx->sectionIDMeta = PLSwiftTypeByMangledName(names->sectionID);
+    ctx->itemIDMeta    = PLSwiftTypeByMangledName(names->itemID);
+    ctx->viewTypeMeta  = PLSwiftTypeByMangledName(names->viewType);
+    ctx->linkMeta      = PLSwiftTypeByMangledName(names->linkModel);
+    ctx->toggleMeta      = PLSwiftTypeByMangledName(names->toggleModel);
+    ctx->toggleStateMeta = PLSwiftTypeByMangledName(names->toggleState);
+    ctx->iconMeta        = PLSwiftTypeByMangledName(names->icon);
+    ctx->iconTypeMeta    = PLSwiftTypeByMangledName(names->iconType);
     if (!ctx->sectionMeta || !ctx->itemMeta) return NO;
 
     ctx->sectionStride = PLSwiftTypeStride(ctx->sectionMeta);
@@ -153,23 +278,40 @@ static BOOL PLResolve(PLRootContext *ctx) {
     ctx->sectionHeader = PLSwiftStructOffsetOfField(ctx->sectionMeta, "headerText");
     ctx->sectionItems  = PLSwiftStructOffsetOfField(ctx->sectionMeta, "items");
     ctx->itemID        = PLSwiftStructOffsetOfField(ctx->itemMeta, "id");
-    ctx->itemViewType  = PLSwiftStructOffsetOfField(ctx->itemMeta, "viewType");
-    ctx->linkTitle     = ctx->linkMeta ? PLSwiftStructOffsetOfField(ctx->linkMeta, "primaryText") : -1;
+    ctx->itemViewType  = PLSwiftStructOffsetOfField(ctx->itemMeta, names->viewTypeField);
+    ctx->linkTitle     = ctx->linkMeta ? PLSwiftStructOffsetOfField(ctx->linkMeta, names->titleField) : -1;
     ctx->linkIcon      = ctx->linkMeta ? PLSwiftStructOffsetOfField(ctx->linkMeta, "icon") : -1;
+    ctx->iconType      = !names->sidebar ? 0
+        : ctx->iconMeta ? PLSwiftStructOffsetOfField(ctx->iconMeta, "iconType") : -1;
     if (ctx->sectionItems < 0 || ctx->itemViewType < 0) return NO;
 
     ctx->toggleTag      = ctx->viewTypeMeta ? PLSwiftEnumTagNamed(ctx->viewTypeMeta, kPLToggleCase)
                                             : UINT32_MAX;
     ctx->toggleIcon     = ctx->toggleMeta ? PLSwiftStructOffsetOfField(ctx->toggleMeta, "icon") : -1;
-    ctx->toggleTitle    = ctx->toggleMeta ? PLSwiftStructOffsetOfField(ctx->toggleMeta, "primaryText") : -1;
+    ctx->toggleTitle    = ctx->toggleMeta ? PLSwiftStructOffsetOfField(ctx->toggleMeta, names->titleField) : -1;
     ctx->toggleState    = ctx->toggleMeta ? PLSwiftStructOffsetOfField(ctx->toggleMeta, "state") : -1;
     ctx->stateIsOn      = ctx->toggleStateMeta ? PLSwiftClassOffsetOfField(ctx->toggleStateMeta, "_isOn") : -1;
     ctx->stateSetIsOn   = ctx->toggleStateMeta ? PLSwiftClassOffsetOfField(ctx->toggleStateMeta, "setIsOn") : -1;
     ctx->stateRegistrar = ctx->toggleStateMeta
         ? PLSwiftClassOffsetOfField(ctx->toggleStateMeta, "_$observationRegistrar") : -1;
 
-    Class listModel = objc_getClass(kPLListModelClass.UTF8String);
+    Class listModel = objc_getClass(names->listClass);
     if (!listModel) return NO;
+    Ivar cached = class_getInstanceVariable(listModel, names->snapshotField);
+    if (!cached) return NO;
+    ctx->snapshotOffset = (int32_t)ivar_getOffset(cached);
+
+    if (names->sidebar) {
+        ctx->model = PLFindSidebarModel(listModel, ctx->snapshotOffset);
+        if (!ctx->model) return NO;
+        ctx->snapshot = (uint8_t *)(void *)ctx->model + ctx->snapshotOffset;
+        ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
+        sSidebar = *ctx;
+        PLRootLog(@"[resolve] offsets: items %d, type %d, text %d, icon %d+%d; toggle tag %u state %d",
+                  ctx->sectionItems, ctx->itemViewType, ctx->linkTitle, ctx->linkIcon, ctx->iconType,
+                  ctx->toggleTag, ctx->toggleState);
+        return ctx->sectionCount > 0;
+    }
 
     // Walking the malloc zones is the only way to reach the model (see PLHeap.h), and far too
     // expensive to repeat, so the instance is remembered. It lives as long as the scene does,
@@ -182,13 +324,10 @@ static BOOL PLResolve(PLRootContext *ctx) {
     }
     __unsafe_unretained id instances[1] = { sModel };
 
-    Ivar cached = class_getInstanceVariable(listModel, "_cachedDataModel");
-    if (!cached) return NO;
-
     // The snapshot's first stored property is the section array, and the Optional wrapping it
     // rides in that array pointer's spare bits, so a nil snapshot reads as a null buffer.
     ctx->model = instances[0];
-    ctx->snapshot = (__bridge void *)instances[0] + ivar_getOffset(cached);
+    ctx->snapshot = (__bridge void *)instances[0] + ctx->snapshotOffset;
     ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
     return ctx->sectionCount > 0;
 }
@@ -349,6 +488,73 @@ static UIImage *PLIconForEntry(NSDictionary *record) {
     return nil;
 }
 
+// --- row icons ----------------------------------------------------------------------------
+//
+// An iOS 18 row icon can hold a UIImage. The iOS 27 one can only name an image: a bundle
+// identifier, a file type, or an entry of a bundle's compiled asset catalog, which tweaks do not
+// ship. So the row is given a bundle identifier of its own, and the hook on ISBundleIdentifierIcon
+// in Tweak.xm answers for it with the image kept here.
+
+@interface IFImage : NSObject
+- (instancetype)initWithCGImage:(CGImageRef)image scale:(CGFloat)scale;
+@end
+
+static NSMutableDictionary<NSString *, id> *PLIconImages(void) {
+    static NSMutableDictionary *images;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ images = [[NSMutableDictionary alloc] init]; });
+    return images;
+}
+
+// Locked, because icons are not only asked for on the main thread.
+id PLRootListIconForBundleIdentifier(NSString *identifier) {
+    if (![identifier isKindOfClass:NSString.class] || ![identifier hasPrefix:@(kPLIdentityPrefix)]) return nil;
+    NSMutableDictionary *images = PLIconImages();
+    @synchronized (images) {
+        return [[images[identifier] retain] autorelease];
+    }
+}
+
+static BOOL PLRegisterIcon(NSString *identifier, UIImage *icon) {
+    Class imageClass = objc_getClass("IFImage");
+    if (![imageClass instancesRespondToSelector:@selector(initWithCGImage:scale:)] || !icon.CGImage) return NO;
+    NSMutableDictionary *images = PLIconImages();
+    @synchronized (images) {
+        if (images[identifier]) return YES;
+        IFImage *image = [[imageClass alloc] initWithCGImage:icon.CGImage scale:icon.scale];
+        if (!image) return NO;
+        images[identifier] = image;
+        [image release];
+    }
+    return YES;
+}
+
+// Puts the tweak's own artwork in a row's icon. The old value owns a reference and is destroyed
+// before being overwritten. Leaves the template's icon alone when anything needed is missing.
+static void PLWriteIcon(PLRootContext *ctx, void *iconField, NSString *title, UIImage *icon) {
+    size_t size = ctx->iconTypeMeta ? PLSwiftTypeSize(ctx->iconTypeMeta) : 0;
+    if (!icon || size == 0 || ctx->iconType < 0) return;
+    void *field = (uint8_t *)iconField + ctx->iconType;
+
+    if (!PLNames()->sidebar) {
+        PLSwiftValueDestroy(field, ctx->iconTypeMeta);
+        memset(field, 0, size);
+        // Retained by hand, because the field is written as raw memory.
+        *(void **)field = (void *)[icon retain];
+        PLSwiftEnumInject(field, kPLIconImageTag, ctx->iconTypeMeta);
+        return;
+    }
+
+    // bundleIcon(bundleIdentifier: String)
+    uint32_t tag = PLSwiftEnumTagNamed(ctx->iconTypeMeta, "bundleIcon");
+    NSString *identifier = PLIdentityKeyForTitle(title);
+    if (tag == UINT32_MAX || size < 2 * sizeof(void *) || !PLRegisterIcon(identifier, icon)) return;
+    PLSwiftValueDestroy(field, ctx->iconTypeMeta);
+    memset(field, 0, size);
+    PLSwiftStringInitialize(identifier.UTF8String, field);
+    PLSwiftEnumInject(field, tag, ctx->iconTypeMeta);
+}
+
 // --- inline switch rows ---------------------------------------------------------------------
 //
 // An entry whose cell is a PSSwitchCell is the tweak's switch itself, not a link to a page. The
@@ -464,7 +670,7 @@ static void PLToggleChanged(const void *token, BOOL value) {
 // SwiftUI's update, where enumerating the malloc zones would hold each zone's lock (see PLHeap.h).
 static const void *PLSampleToggleState(PLRootContext *ctx) {
     size_t viewTypeSize = PLSwiftTypeSize(ctx->viewTypeMeta);
-    uint8_t scratch[128];
+    _Alignas(16) uint8_t scratch[256];
     if (viewTypeSize == 0 || viewTypeSize > sizeof(scratch)) return NULL;
 
     for (NSInteger i = 0; i < ctx->sectionCount; i++) {
@@ -585,16 +791,16 @@ static BOOL PLSetItemToggle(PLRootContext *ctx, void *item, NSString *title, UII
         ctx->toggleIcon < 0 || ctx->toggleTitle < 0 || ctx->toggleState < 0 ||
         ctx->linkIcon < 0) return NO;
 
-    const void *iconMeta = PLSwiftTypeByMangledName(kPLIconTypeType);
+    const void *iconMeta = ctx->iconMeta;
     size_t iconSize = iconMeta ? PLSwiftTypeSize(iconMeta) : 0;
     size_t viewTypeSize = PLSwiftTypeSize(ctx->viewTypeMeta);
-    uint8_t iconScratch[64];
+    _Alignas(16) uint8_t iconScratch[96];
     if (iconSize == 0 || iconSize > sizeof(iconScratch) || viewTypeSize == 0) return NO;
 
     void *viewType = (uint8_t *)item + ctx->itemViewType;
     uint32_t tag = PLSwiftEnumTag(viewType, ctx->viewTypeMeta);
     const char *caseName = PLSwiftEnumCaseName(ctx->viewTypeMeta, tag);
-    if (!caseName || strcmp(caseName, "link") != 0) return NO;
+    if (!caseName || strcmp(caseName, PLNames()->linkCase) != 0) return NO;
 
     void *state = PLMakeToggleState(ctx, PLEntrySwitchValue(entry),
                                     PLBindingForTitle(title, entry));
@@ -615,13 +821,7 @@ static BOOL PLSetItemToggle(PLRootContext *ctx, void *item, NSString *title, UII
     // The allocation's reference passes to the model, which releases it with the row.
     *(void **)((uint8_t *)viewType + ctx->toggleState) = state;
 
-    if (icon) {
-        void *field = (uint8_t *)viewType + ctx->toggleIcon;
-        PLSwiftValueDestroy(field, iconMeta);
-        memset(field, 0, iconSize);
-        *(void **)field = (void *)[icon retain];
-        PLSwiftEnumInject(field, kPLIconImageTag, iconMeta);
-    }
+    PLWriteIcon(ctx, (uint8_t *)viewType + ctx->toggleIcon, title, icon);
 
     PLSwiftEnumInject(viewType, ctx->toggleTag, ctx->viewTypeMeta);
     return YES;
@@ -632,23 +832,12 @@ static BOOL PLSetItemAppearance(PLRootContext *ctx, void *item, NSString *title,
     void *viewType = (uint8_t *)item + ctx->itemViewType;
     uint32_t tag = PLSwiftEnumTag(viewType, ctx->viewTypeMeta);
     const char *caseName = PLSwiftEnumCaseName(ctx->viewTypeMeta, tag);
-    if (!caseName || strcmp(caseName, "link") != 0) return NO;
+    if (!caseName || strcmp(caseName, PLNames()->linkCase) != 0) return NO;
 
     PLSwiftEnumProject(viewType, ctx->viewTypeMeta);
     PLSwiftStringAssign((uint8_t *)viewType + ctx->linkTitle, title.UTF8String);
 
-    // Icon.IconType.image carries a UIImage, so the row shows the tweak's own artwork rather
-    // than the template's. The old value owns a reference and is destroyed before being
-    // overwritten; the new one is retained by hand, because the field is written as raw memory.
-    const void *iconMeta = PLSwiftTypeByMangledName(kPLIconTypeType);
-    int32_t iconOffset = ctx->linkMeta ? PLSwiftStructOffsetOfField(ctx->linkMeta, "icon") : -1;
-    if (icon && iconMeta && iconOffset >= 0) {
-        void *field = (uint8_t *)viewType + iconOffset;
-        PLSwiftValueDestroy(field, iconMeta);
-        memset(field, 0, PLSwiftTypeSize(iconMeta));
-        *(void **)field = (void *)[icon retain];
-        PLSwiftEnumInject(field, kPLIconImageTag, iconMeta);
-    }
+    if (ctx->linkIcon >= 0) PLWriteIcon(ctx, (uint8_t *)viewType + ctx->linkIcon, title, icon);
 
     PLSwiftEnumInject(viewType, tag, ctx->viewTypeMeta);
     return YES;
@@ -728,7 +917,7 @@ static BOOL PLItemIsLink(PLRootContext *ctx, const void *item) {
     const void *viewType = (const uint8_t *)item + ctx->itemViewType;
     const char *caseName = PLSwiftEnumCaseName(ctx->viewTypeMeta,
                                                PLSwiftEnumTag(viewType, ctx->viewTypeMeta));
-    return caseName && strcmp(caseName, "link") == 0;
+    return caseName && strcmp(caseName, PLNames()->linkCase) == 0;
 }
 
 // The section the injected one is copied from, and the row inside it the rows are copied from.
@@ -789,7 +978,7 @@ static NSInteger PLSectionInsertIndex(PLRootContext *ctx) {
 // one that kept the template's would replace the template's entry in the table.
 static void PLEnterInLookups(PLRootContext *ctx, const void *section, BOOL sectionHasOwnIdentity,
                              const uint8_t *items, NSUInteger count) {
-    const void *snapshotMeta = PLSwiftTypeByMangledName(kPLSnapshotType);
+    const void *snapshotMeta = PLSwiftTypeByMangledName(PLNames()->snapshot);
     if (!snapshotMeta) { PLRootLog(@"[inject] no snapshot type; lookups left as they are"); return; }
     // Each table is used only when it holds exactly [identifier: model] for the types about to be
     // stored; a release that changed either is left untouched rather than corrupted.
@@ -1441,6 +1630,7 @@ UIViewController *PLRootListPaneForCurrentSelection(void) {
 
 // Defined below, with the rest of the selection reading.
 static uint8_t *PLSelectionField(PLRootContext *ctx);
+static uint8_t PLSelectionDiscriminator(PLRootContext *ctx, const uint8_t *selection);
 
 static NSString *PLTitleForPane(UIViewController *pane) {
     for (NSString *title in PLPaneCache()) {
@@ -1461,7 +1651,7 @@ static void PLReassertSelectionForPane(UIViewController *pane) {
     if (!selection || size == 0 || tag == UINT32_MAX) return;
     // A real none is left alone: it means nothing is selected, not that something else was
     // selected in our place.
-    if (selection[32] == 0xff) return;
+    if (PLSelectionDiscriminator(&ctx, selection) == 0xff) return;
 
     // The value being replaced is a live identifier that may own a String, so it is destroyed
     // through its own witness rather than overwritten -- what Swift itself does on assignment.
@@ -1484,11 +1674,40 @@ static void PLReassertSelectionForPane(UIViewController *pane) {
 // It holds an Optional<PrimarySettingsListItemIdentifier> whose discriminator rides in the
 // payload's spare bits -- byte 32, where 0xff is none -- so the bytes at this address are the
 // identifier itself, and a valid identifier written there reads back as .some of that value.
+//
+// On iOS 27 the list only points at an object holding the selection. That object is of a generic
+// class, and is read only when it is exactly the class expected.
 static uint8_t *PLSelectionField(PLRootContext *ctx) {
+    if (PLNames()->sidebar) {
+        static const void *selectionMeta;
+        static int32_t stateOffset = -1, storageOffset = -1;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            Class listClass = objc_getClass(PLNames()->listClass);
+            Ivar state = listClass ? class_getInstanceVariable(listClass, "_selectionState") : NULL;
+            selectionMeta = PLSwiftTypeByMangledName(PLNames()->selection);
+            if (state) stateOffset = (int32_t)ivar_getOffset(state);
+            if (selectionMeta) storageOffset = PLSwiftClassOffsetOfField(selectionMeta, "currentSelectionStorage");
+            PLRootLog(@"[select] state at %d, storage at %d", stateOffset, storageOffset);
+        });
+        if (!ctx->model || stateOffset < 0 || storageOffset < 0) return NULL;
+        void *state = *(void *const *)((const uint8_t *)(void *)ctx->model + stateOffset);
+        if (!state || (const void *)object_getClass((id)state) != selectionMeta) return NULL;
+        return (uint8_t *)state + storageOffset;
+    }
+
     Class listModel = object_getClass(ctx->model);
     Ivar ivar = listModel ? class_getInstanceVariable(listModel, "effectiveSelection") : NULL;
     if (!ivar || !ctx->model) return NULL;
     return (uint8_t *)(__bridge void *)ctx->model + ivar_getOffset(ivar);
+}
+
+// 0xff when nothing is selected. Asked through the type's witnesses on iOS 27, where none is not
+// marked in byte 32.
+static uint8_t PLSelectionDiscriminator(PLRootContext *ctx, const uint8_t *selection) {
+    if (!PLNames()->sidebar) return selection[32];
+    if (PLSwiftOptionalIsNone(selection, ctx->itemIDMeta)) return 0xff;
+    return (uint8_t)MIN(PLSwiftEnumTag(selection, ctx->itemIDMeta), 0xfeu);
 }
 
 static NSString *PLTitleForItemID(PLRootContext *ctx, const void *identifier);
@@ -1499,11 +1718,12 @@ static NSString *PLSelectedTweakTitle(PLRootContext *ctx) {
     if (!selection) return nil;
 
     static uint8_t lastDiscriminator = 0xff;
-    if (selection[32] != lastDiscriminator) {
-        lastDiscriminator = selection[32];
-        PLRootLog(@"[select] discriminator %u", selection[32]);
+    uint8_t discriminator = PLSelectionDiscriminator(ctx, selection);
+    if (discriminator != lastDiscriminator) {
+        lastDiscriminator = discriminator;
+        PLRootLog(@"[select] discriminator %u", discriminator);
     }
-    if (selection[32] == 0xff) return nil;
+    if (discriminator == 0xff) return nil;
     return PLTitleForItemID(ctx, selection);
 }
 
@@ -1582,7 +1802,7 @@ NSString *PLRootListTweakTitleForURLString(NSString *string) {
 // list, which is built once and never changes, and the type metadata, which the runtime caches.
 void PLRootListFillItemIdentifierForURL(void *result, id url) {
     if (!result || ![url isKindOfClass:NSURL.class]) return;
-    const void *meta = PLSwiftTypeByMangledName(kPLItemIDType);
+    const void *meta = PLSwiftTypeByMangledName(PLNames()->itemID);
     if (!meta) return;
     // A real result is left alone. Asked through the type's witnesses, the way Settings checks
     // it at the call site: on 18.6 this Optional marks none with 0xff in the tag byte (112), not
@@ -1611,7 +1831,7 @@ static UICollectionView *PLFindRootCollectionView(UIView *view, int depth) {
     if (!view || depth > 40) return nil;
     if ([view isKindOfClass:UICollectionView.class]) {
         id delegate = ((UICollectionView *)view).delegate;
-        if (delegate && [NSStringFromClass([delegate class]) containsString:@"PrimarySettingsListItemIdentifier"]) {
+        if (delegate && [NSStringFromClass([delegate class]) containsString:@(PLNames()->listDelegate)]) {
             return (UICollectionView *)view;
         }
     }

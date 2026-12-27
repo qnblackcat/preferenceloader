@@ -170,6 +170,71 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 %end
 /* }}} */
 
+/* {{{ Root list (iOS 27+)
+   The app no longer has a scene delegate of its own to hook, and it publishes the whole list once
+   while launching instead of rebuilding it as providers report in. The injector therefore has to be
+   in place before the list is first drawn: a section added afterwards is not picked up. */
+@interface ISBundleIdentifierIcon : NSObject
+- (NSString *)bundleIdentifier;
+@end
+
+%group SidebarIcons
+
+// Rows of the iOS 27 list name their icon instead of carrying it; see PLWriteIcon in PLRootList.m.
+%hook ISBundleIdentifierIcon
+
+- (id)imageForDescriptor:(id)descriptor {
+	return PLRootListIconForBundleIdentifier([self bundleIdentifier]) ?: %orig;
+}
+
+%end
+
+%end
+
+static void PLInstallSidebarInjectorAtLaunch(void) {
+	[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification
+	                                                object:nil
+	                                                 queue:nil
+	                                            usingBlock:^(NSNotification *notification) {
+		if (objc_getClass("ISBundleIdentifierIcon")) {
+			%init(SidebarIcons);
+		}
+		PLRootListInstallInjector();
+	}];
+}
+/* }}} */
+
+/* {{{ Switch defaults (iOS 27+)
+   A switch cell now prints its value under the label whenever that value is a string. A plist that
+   gives the default as "1" rather than as a boolean, which old-style plists cannot avoid, therefore
+   shows a stray 0 or 1 until the switch is first flipped. Turned into a boolean as the page is
+   loaded, subpages included. */
+%group SwitchDefaults
+
+%hook PSListController
+
+- (NSMutableArray *)loadSpecifiersFromPlistName:(NSString *)name target:(PSListController *)target bundle:(NSBundle *)bundle {
+	NSMutableArray *specifiers = %orig;
+	NSUInteger converted = 0;
+	for (PSSpecifier *specifier in specifiers) {
+		if (specifier.cellType != PSSwitchCell) continue;
+		id value = [specifier propertyForKey:@"default"];
+		if (![value isKindOfClass:NSString.class]) continue;
+		[specifier setProperty:@([value boolValue]) forKey:@"default"];
+		converted++;
+	}
+	if (converted > 0) {
+		PLRootListNote([NSString stringWithFormat:@"[switch] %@: %lu string default(s) converted",
+		               name, (unsigned long)converted]);
+	}
+	return specifiers;
+}
+
+%end
+
+%end
+/* }}} */
+
 /* {{{ Keeping the pushed pane on screen
    Settings pushes a container for the selected row, then decides that an identifier it does not
    know leads nowhere, clears the selection and takes the container away again. These hooks
@@ -709,8 +774,14 @@ static void PLHookSettingsSearch(void) {
 	// moving or renaming the scene delegate, an objc_getClass probe can.
 	PLRootListNote([NSString stringWithFormat:@"targetRootClass = %s",
 	               targetRootClass ? class_getName(targetRootClass) : "(none)"]);
-	if (objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
-		%init(RootList);
+	BOOL sidebar = PLRootListUsesSidebarModel();
+	if (sidebar || objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
+		if (sidebar) {
+			PLInstallSidebarInjectorAtLaunch();
+			%init(SwitchDefaults);
+		} else {
+			%init(RootList);
+		}
 		%init(Navigation);
 		// SwiftUI is linked by Settings, so the class is already there. If a release renames it, pages
 		// go back to being wrapped, and nothing else is affected.
