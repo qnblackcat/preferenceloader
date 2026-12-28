@@ -15,6 +15,10 @@
 #define DEBUG_TAG "libprefs"
 #import "debug.h"
 
+// Looked up by TweakPrefs to tell that this PreferenceLoader honours its "Show in Settings"
+// switch; see SettingsEntriesTurnedOff in Tweak.xm.
+extern "C" __attribute__((visibility("default"), used)) const int PLSupportsHidingFromSettings = 1;
+
 /* {{{ Imports (Preferences.framework) */
 extern "C" NSArray* SpecifiersFromPlist(NSDictionary* plist,
 					PSSpecifier* prevSpec,

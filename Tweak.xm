@@ -1,6 +1,7 @@
 #import <Preferences/Preferences.h>
 #import <substrate.h>
 #import <dlfcn.h>
+#import <unistd.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/getsect.h>
@@ -759,9 +760,22 @@ static void PLHookSettingsSearch(void) {
 }
 /* }}} */
 
+// Whether TweakPrefs, an app that opens the same entries on its own, was told to keep them out of
+// Settings. Ignored once the app is gone, or there would be no way left to reach the entries.
+static BOOL SettingsEntriesTurnedOff(void) {
+	if (access(jbroot("/Applications/TweakPrefs.app"), F_OK) != 0) return NO;
+	return CFPreferencesGetAppBooleanValue(CFSTR("HideFromSettings"), CFSTR("com.qn.tweakprefs"), NULL);
+}
+
 %ctor {
 	PLCrashLogInstall();
 	PLRootListNote([NSString stringWithFormat:@"ctor in %@", NSBundle.mainBundle.bundleIdentifier]);
+
+	// Before any hook is installed, so that Settings runs as if this tweak were not there.
+	if (SettingsEntriesTurnedOff()) {
+		PLRootListNote(@"entries are turned off in TweakPrefs; nothing hooked");
+		return;
+	}
 
 	// Only the two real root list controllers. Upstream also falls back to PSGGeneralController,
 	// which on iOS 18 and later is every launch, and puts the entries inside General; the root
