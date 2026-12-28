@@ -12,6 +12,7 @@
 #import "prefs.h"
 #import "PLRootList.h"
 #import "PLSearchIndex.h"
+#import "PLSliderCell.h"
 #import "PLCrashLog.h"
 
 #define DEBUG_TAG "PreferenceLoader"
@@ -204,11 +205,12 @@ static void PLInstallSidebarInjectorAtLaunch(void) {
 }
 /* }}} */
 
-/* {{{ Switch defaults (iOS 27+)
+/* {{{ Switch defaults and slider cells (iOS 27+)
    A switch cell now prints its value under the label whenever that value is a string. A plist that
    gives the default as "1" rather than as a boolean, which old-style plists cannot avoid, therefore
    shows a stray 0 or 1 until the switch is first flipped. Turned into a boolean as the page is
-   loaded, subpages included. */
+   loaded, subpages included. Slider rows get the original cell back at the same point; see
+   PLSliderCell.h. */
 %group SwitchDefaults
 
 %hook PSListController
@@ -226,6 +228,11 @@ static void PLInstallSidebarInjectorAtLaunch(void) {
 	if (converted > 0) {
 		PLRootListNote([NSString stringWithFormat:@"[switch] %@: %lu string default(s) converted",
 		               name, (unsigned long)converted]);
+	}
+	NSUInteger sliders = PLRestoreSliderCells(specifiers, bundle);
+	if (sliders > 0) {
+		PLRootListNote([NSString stringWithFormat:@"[slider] %@: %lu row(s) back on the original cell",
+		               name, (unsigned long)sliders]);
 	}
 	return specifiers;
 }
