@@ -497,15 +497,17 @@ static BOOL PLIsSwiftUIObject(id object) {
 static NSString *const kPLSpotlightActivityType = @"com.apple.corespotlightitem";
 static NSString *const kPLSpotlightIdentifierKey = @"kCSSearchableItemActivityIdentifier";
 
-static NSString *PLTweakTitleForActivity(NSUserActivity *activity) {
+// The URL naming an installed entry, or nil.
+static NSString *PLTweakURLForActivity(NSUserActivity *activity) {
 	if (![activity.activityType isEqualToString:kPLSpotlightActivityType]) return nil;
-	return PLRootListTweakTitleForURLString(activity.userInfo[kPLSpotlightIdentifierKey]);
+	NSString *url = activity.userInfo[kPLSpotlightIdentifierKey];
+	return PLRootListTweakTitleForURLString(url) ? url : nil;
 }
 
-static NSString *PLTweakTitleForURLContexts(NSSet<UIOpenURLContext *> *contexts) {
+static NSString *PLTweakURLForContexts(NSSet<UIOpenURLContext *> *contexts) {
 	for (UIOpenURLContext *context in contexts) {
-		NSString *title = PLRootListTweakTitleForURLString(context.URL.absoluteString);
-		if (title) return title;
+		NSString *url = context.URL.absoluteString;
+		if (PLRootListTweakTitleForURLString(url)) return url;
 	}
 	return nil;
 }
@@ -516,30 +518,30 @@ static NSString *PLTweakTitleForURLContexts(NSSet<UIOpenURLContext *> *contexts)
 // Settings is let come up as it would, and the entry is opened once the list is there.
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
 	%orig;
-	NSString *title = PLTweakTitleForURLContexts(options.URLContexts);
+	NSString *url = PLTweakURLForContexts(options.URLContexts);
 	for (NSUserActivity *activity in options.userActivities) {
-		if (title) break;
-		title = PLTweakTitleForActivity(activity);
+		if (url) break;
+		url = PLTweakURLForActivity(activity);
 	}
-	if (title) PLRootListOpenTweak(title);
+	if (url) PLRootListOpenURL(url);
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
-	NSString *title = PLTweakTitleForURLContexts(contexts);
-	if (!title) {
+	NSString *url = PLTweakURLForContexts(contexts);
+	if (!url) {
 		%orig;
 		return;
 	}
-	PLRootListOpenTweak(title);
+	PLRootListOpenURL(url);
 }
 
 - (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)activity {
-	NSString *title = PLTweakTitleForActivity(activity);
-	if (!title) {
+	NSString *url = PLTweakURLForActivity(activity);
+	if (!url) {
 		%orig;
 		return;
 	}
-	PLRootListOpenTweak(title);
+	PLRootListOpenURL(url);
 }
 
 %end
@@ -565,7 +567,7 @@ static NSString *PLTweakTitleForURLContexts(NSSet<UIOpenURLContext *> *contexts)
    Tapping a result does not go through the scene delegate: the search hands the result's URL
    straight to Settings' own URL router, which finds no route for a tweak's title and drops it
    ("Route provider ... discarded url"). The router is wrapped too, and a URL naming an entry is
-   opened the way a link to it is (PLRootListOpenTweak) instead of being routed. */
+   opened the way a link to it is (PLRootListOpenURL) instead of being routed. */
 
 typedef void (*PLSearchURLResolverFn)(void *result __attribute__((swift_indirect_result)),
                                       const void *url __attribute__((swift_context)))
@@ -695,7 +697,7 @@ static void PLURLRouter(const void *url, void *a1, void *a2, void *a3,
 		return;
 	}
 	PLRootListNote([NSString stringWithFormat:@"[search] routing %@ to its entry", value.absoluteString]);
-	PLRootListOpenTweak(title);
+	PLRootListOpenURL(value.absoluteString);
 }
 
 enum { kPLRouterScanWindow = 2048 };  // instructions searched back from the message for the entry
@@ -798,6 +800,7 @@ static BOOL SettingsEntriesTurnedOff(void) {
 	BOOL sidebar = PLRootListUsesSidebarModel();
 	if (sidebar || objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
 		if (sidebar) {
+			PLRootListHookMutations();
 			PLInstallSidebarInjectorAtLaunch();
 			%init(SwitchDefaults);
 		} else {

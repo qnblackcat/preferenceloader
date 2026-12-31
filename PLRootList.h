@@ -23,6 +23,10 @@ BOOL PLRootListUsesSidebarModel(void);
 // identifier is not one the tweak gave out. iOS 27 only; safe off the main thread.
 id PLRootListIconForBundleIdentifier(NSString *identifier);
 
+// Hooks Observation's withMutation so the iOS 27 list is filled the moment it publishes a
+// snapshot. Call before Settings builds its interface.
+void PLRootListHookMutations(void);
+
 // Installs a runloop observer that appends the section to each snapshot Apple publishes.
 //
 // The model is rebuilt several times while Settings launches, and every rebuild is published
@@ -80,7 +84,7 @@ UIScrollView *PLRootListRootScrollView(void);
 void PLRootListNoteForeground(void);
 
 // The entry a prefs:root=<title> URL (or App-prefs:) names, or nil when the root value is not the
-// title of an installed entry. A trailing &path=... is tolerated.
+// title of an installed entry. Anything after an & is ignored here.
 NSString *PLRootListTweakTitleForURLString(NSString *string);
 
 // Writes the row identifier of the entry a prefs:root=<title> URL names into `result`, an
@@ -91,8 +95,9 @@ void PLRootListFillItemIdentifierForURL(void *result, id url);
 // Opens the entry's pane as if its row had been tapped: back to the root list if another page is
 // open, then the row is scrolled into view and selected. Retried for a few seconds while the list
 // or the injected section is not there yet, which is the case when the URL launched Settings.
-// Main thread only.
-void PLRootListOpenTweak(NSString *title);
+// Main thread only. `url` is a prefs:root=<title> URL; anything else in it, such as path=, is
+// handed to the pane once it is shown.
+void PLRootListOpenURL(NSString *url);
 
 // Appends a line to the tweak's log. DEBUG builds only: NSLog is not readable from a shell on
 // the device, so PLRootLog also writes to /var/mobile/pl/rootlist.log. In release builds this

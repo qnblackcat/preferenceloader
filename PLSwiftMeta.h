@@ -79,16 +79,7 @@ void PLSwiftValueInitializeWithCopy(void *destination, const void *source, const
 // before overwriting a field that owns references.
 void PLSwiftValueDestroy(void *value, const void *metadata);
 
-// Allocates a native Swift array buffer for `count` elements of the same type as the array at
-// `templateField`, with the element storage left uninitialised. The buffer class is taken from
-// the template: there is no way to name _ContiguousArrayStorage<Element> for an element type
-// internal to another module, but the array already in the model is the right specialisation.
-// NULL if the template has no buffer.
-void *PLSwiftArrayAllocate(const void *templateField, NSInteger count,
-                           size_t stride, size_t alignmentMask);
 
-// Byte offset of the first element inside an array buffer.
-size_t PLSwiftArrayElementOffset(void);
 
 // Element count and allocated capacity of a native Swift array whose storage pointer sits at
 // `arrayField`. Both return -1 for a nil Optional array field. Capacity matters because an
@@ -112,6 +103,11 @@ NSInteger PLSwiftBoolClosureSize(void);
 void PLSwiftStringInitialize(const char *cString, void *out);
 void PLSwiftStringAssign(void *pointer, const char *cString);
 char *PLSwiftStringCopyUTF8(const void *pointer);
+
+// Implemented in PLSwiftArray.swift.
+void PLSwiftArrayRemoveAll(void *arrayField, const void *elementType);
+void PLSwiftArrayInsertValue(void *arrayField, const void *value, NSInteger index,
+                             const void *elementType);
 
 // Implemented in PLSwiftDictionary.swift; see there for why it is not plain C.
 BOOL PLSwiftDictionarySetValue(void *dictionary, const void *key, const void *value,

@@ -29,6 +29,7 @@
 @end
 
 #import <dlfcn.h>
+#import <substrate.h>
 #import <ptrauth.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -170,9 +171,6 @@ enum { kPLIconImageTag = 0 };
 // the positions move between releases.
 static const char *const kPLToggleCase = "toggle";
 
-// The count field inside a native Swift array buffer, after its object header.
-enum { kPLArrayCountOffset = 16 };
-
 // Everything needed to walk the live root list. Resolved fresh on each use: the model is rebuilt
 // whenever one of its asynchronous providers reports in, so a cached snapshot pointer goes
 // stale.
@@ -243,6 +241,9 @@ static id PLFindSidebarModel(Class listClass, int32_t snapshotOffset) {
     return nil;
 }
 
+// The list object last seen changing, as reported by the mutation hook. Retained.
+static id gPLMutatedModel = nil;
+
 static BOOL PLResolve(PLRootContext *ctx) {
     const PLRootNames *names = PLNames();
 
@@ -250,7 +251,7 @@ static BOOL PLResolve(PLRootContext *ctx) {
     // snapshot changes once the list has been found. Main thread only, like everything that
     // resolves the list.
     static PLRootContext sSidebar;
-    if (names->sidebar && sSidebar.model) {
+    if (names->sidebar && sSidebar.model && (!gPLMutatedModel || sSidebar.model == gPLMutatedModel)) {
         *ctx = sSidebar;
         ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
         return ctx->sectionCount > 0;
@@ -302,7 +303,7 @@ static BOOL PLResolve(PLRootContext *ctx) {
     ctx->snapshotOffset = (int32_t)ivar_getOffset(cached);
 
     if (names->sidebar) {
-        ctx->model = PLFindSidebarModel(listModel, ctx->snapshotOffset);
+        ctx->model = gPLMutatedModel ?: PLFindSidebarModel(listModel, ctx->snapshotOffset);
         if (!ctx->model) return NO;
         ctx->snapshot = (uint8_t *)(void *)ctx->model + ctx->snapshotOffset;
         ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
@@ -1041,13 +1042,20 @@ void PLRootListInjectTweakSection(void) {
         PLRootLog(@"[inject] no link section to copy");
         return;
     }
-    const void *templateItems = (const uint8_t *)templateSection + ctx.sectionItems;
+    // Both read the list as Apple left it, so they are settled before anything moves.
+    NSInteger index = PLSectionInsertIndex(&ctx);
+    uint32_t sectionTag = PLSectionIdentityTag(&ctx);
 
-    void *items = PLSwiftArrayAllocate(templateItems, (NSInteger)titles.count, ctx.itemStride, 7);
-    if (!items) { PLRootLog(@"[inject] item array allocation failed"); return; }
-    uint8_t *itemBase = (uint8_t *)items + PLSwiftArrayElementOffset();
+    // The new section is built aside and only then inserted, so the list never sees half of one.
+    // One scratch value is enough for the items: appending copies it.
+    void *section = calloc(1, ctx.sectionStride);
+    void *item = calloc(1, ctx.itemStride);
+    if (!section || !item) { free(section); free(item); return; }
+    PLSwiftValueInitializeWithCopy(section, templateSection, ctx.sectionMeta);
+    void *items = (uint8_t *)section + ctx.sectionItems;
+    PLSwiftArrayRemoveAll(items, ctx.itemMeta);
+
     for (NSUInteger i = 0; i < titles.count; i++) {
-        void *item = itemBase + i * ctx.itemStride;
         PLSwiftValueInitializeWithCopy(item, templateItem, ctx.itemMeta);
         PLSetItemIdentity(&ctx, item, PLIdentityKeyForTitle(titles[i]));
         NSDictionary *record = PLEntriesByTitle()[titles[i]];
@@ -1061,56 +1069,21 @@ void PLRootListInjectTweakSection(void) {
             PLRootLog(@"[inject] row %lu (%@) is a switch", (unsigned long)i, titles[i]);
         } else if (!PLSetItemAppearance(&ctx, item, titles[i], image)) {
             PLRootLog(@"[inject] row %lu is not a link; aborting", (unsigned long)i);
+            PLSwiftValueDestroy(item, ctx.itemMeta);
+            PLSwiftValueDestroy(section, ctx.sectionMeta);
+            free(item);
+            free(section);
             return;
         }
+        PLSwiftArrayInsertValue(items, item, (NSInteger)i, ctx.itemMeta);
+        PLSwiftValueDestroy(item, ctx.itemMeta);
     }
+    free(item);
 
-    // Written into the array's spare capacity when the section belongs at the end and there is
-    // room, into a larger buffer otherwise.
-    //
-    // The root array is grown by appends and so usually carries slack, but not always: some
-    // layouts arrive with capacity exactly one above the count, Apple's next rebuild fills that
-    // slot, and the injected section appears for one frame and then vanishes.
-    //
-    // Replacing the buffer is safe only because this runs before the evaluation that follows
-    // Apple's rebuild: SwiftUI has not read the model yet and picks up whichever buffer it finds.
-    // The same replacement after a frame had been drawn would be invisible, because the copy
-    // SwiftUI holds shares the old buffer.
-    NSInteger capacity = PLSwiftArrayCapacity(ctx.snapshot);
-    uintptr_t storage = *(const uintptr_t *)ctx.snapshot;
-
-    // Both read the list as Apple left it, so they are settled before the rebuild below moves
-    // any section out from under the context's count and indices.
-    NSInteger index = PLSectionInsertIndex(&ctx);
-    uint32_t sectionTag = PLSectionIdentityTag(&ctx);
-
-    if (capacity <= ctx.sectionCount || index < ctx.sectionCount) {
-        void *grown = PLSwiftArrayAllocate(ctx.snapshot, ctx.sectionCount + 1, ctx.sectionStride, 7);
-        if (!grown) {
-            PLRootLog(@"[inject] could not grow the section array past %td", capacity);
-            return;
-        }
-        // Copied around the gap the new section goes into.
-        uint8_t *base = (uint8_t *)grown + PLSwiftArrayElementOffset();
-        for (NSInteger i = 0; i < ctx.sectionCount; i++) {
-            PLSwiftValueInitializeWithCopy(base + (i < index ? i : i + 1) * ctx.sectionStride,
-                                           PLSwiftArrayElement(ctx.snapshot, i, ctx.sectionStride),
-                                           ctx.sectionMeta);
-        }
-        // The old buffer keeps one retain nobody drops. Releasing it would assert that nothing
-        // else holds the array, which is not a claim this code can make about Apple's model.
-        *(void **)ctx.snapshot = grown;
-        storage = (uintptr_t)grown;
-        capacity = ctx.sectionCount + 1;
-        PLRootLog(@"[inject] rebuilt the section array with %td slots", capacity);
-    }
-
-    void *slot = (void *)(storage + PLSwiftArrayElementOffset() + (size_t)index * ctx.sectionStride);
-    PLSwiftValueInitializeWithCopy(slot, templateSection, ctx.sectionMeta);
     BOOL ownIdentity = ctx.sectionID >= 0 && sectionTag != UINT32_MAX;
     if (ownIdentity) {
         // The template's identifier is an empty case, so it holds nothing to release.
-        void *identifier = (uint8_t *)slot + ctx.sectionID;
+        void *identifier = (uint8_t *)section + ctx.sectionID;
         memset(identifier, 0, PLSwiftTypeSize(ctx.sectionIDMeta));
         PLSwiftEnumInject(identifier, sectionTag, ctx.sectionIDMeta);
         PLRootLog(@"[inject] section identity set to %s (tag %u)",
@@ -1122,16 +1095,13 @@ void PLRootListInjectTweakSection(void) {
         // one of the two. Injected anyway: a section that may not appear is no worse than none.
         PLRootLog(@"[inject] no free section identity; the copy keeps the template's");
     }
-    // The copy retained the template's item array; overwriting the field drops that reference
-    // without releasing it, for the same reason as above.
-    *(void **)((uint8_t *)slot + ctx.sectionItems) = items;
+    PLSwiftArrayInsertValue((void *)ctx.snapshot, section, index, ctx.sectionMeta);
+    PLRootLog(@"[inject] section %td holds %lu row(s)", index, (unsigned long)titles.count);
 
-    // Raising the count is the last step, so the slot is complete before the list can see it.
-    *(NSInteger *)(storage + kPLArrayCountOffset) = ctx.sectionCount + 1;
-    PLRootLog(@"[inject] section %td of %td holds %lu row(s)",
-              index, capacity, (unsigned long)titles.count);
-
-    PLEnterInLookups(&ctx, slot, ownIdentity, itemBase, titles.count);
+    const void *first = PLSwiftArrayElement(items, 0, ctx.itemStride);
+    if (first) PLEnterInLookups(&ctx, section, ownIdentity, first, titles.count);
+    PLSwiftValueDestroy(section, ctx.sectionMeta);
+    free(section);
 }
 
 // When the app last came back to the foreground. Settings rewrites its selection on the way back
@@ -1406,6 +1376,25 @@ void PLRootListFillDetailColumn(void) {
 static const void *gPLInjectedInto = NULL;
 static NSInteger gPLInjectedCount = -1;
 
+static void PLInjectIfNewSnapshot(PLRootContext *ctx, const char *source) {
+    static BOOL injecting = NO;
+    // Keeps almost every call to a couple of loads.
+    const void *storage = *(const void *const *)ctx->snapshot;
+    if (injecting || !storage || (storage == gPLInjectedInto && ctx->sectionCount == gPLInjectedCount)) return;
+
+    PLRootLog(@"[injector] new snapshot %p with %td sections (%s)", storage, ctx->sectionCount, source);
+    (void)source;
+    injecting = YES;
+    PLRootListInjectTweakSection();
+    injecting = NO;
+
+    // Read back afterwards rather than remembered from before: the insertion may replace this very
+    // pointer, and recording the old one would make the next call mistake the new buffer for
+    // Apple's next rebuild.
+    gPLInjectedInto = *(const void *const *)ctx->snapshot;
+    gPLInjectedCount = PLSwiftArrayCount(ctx->snapshot);
+}
+
 static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
     // Ahead of everything else, and ahead of the model resolving: the scroll position has to be
     // put back whether or not the list is reachable this turn.
@@ -1419,18 +1408,7 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
     // hook does not witness.
     PLRootListFillDetailColumn();
 
-    // Keeps almost every runloop turn to a couple of loads.
-    const void *storage = *(const void *const *)ctx.snapshot;
-    if (!storage || (storage == gPLInjectedInto && ctx.sectionCount == gPLInjectedCount)) return;
-
-    PLRootLog(@"[injector] new snapshot %p with %td sections", storage, ctx.sectionCount);
-    PLRootListInjectTweakSection();
-
-    // Read back afterwards rather than remembered from before: when the array has to be grown, the
-    // injection replaces this very pointer, and recording the old one would make the next turn
-    // mistake the new buffer for Apple's next rebuild.
-    gPLInjectedInto = *(const void *const *)ctx.snapshot;
-    gPLInjectedCount = PLSwiftArrayCount(ctx.snapshot);
+    PLInjectIfNewSnapshot(&ctx, "observer");
 }
 
 // The held position is written back twice per runloop pass, from either side of CoreAnimation's
@@ -1440,6 +1418,54 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
 static void PLApplyHeldScrollAfterCommit(CFRunLoopObserverRef observer,
                                          CFRunLoopActivity activity, void *info) {
     PLApplyHeldScroll();
+}
+
+// --- injecting from inside the mutation (iOS 27) ------------------------------------------
+//
+// The iOS 27 list builds its snapshot when first read, stores it through
+// ObservationRegistrar.withMutation(of:keyPath:_:) and hands back what was stored. Adding the
+// section right after that store puts it in what the list renders, whereas the runloop observer
+// can come too late on a slow device. The observer stays as a fallback. Approach taken from
+// github.com/owngoal-dev/preferenceloader (LGPL-3.0).
+//
+// The function is generic and rethrows: result, subject by address, key path, closure and its
+// context, the result type and the Observable witness table; the registrar in the self register
+// and the error register.
+typedef __attribute__((swiftcall)) void (*PLWithMutationFn)(
+    __attribute__((swift_indirect_result)) void *result, const void *subject, const void *keyPath,
+    const void *mutation, const void *context, const void *resultType, const void *witness,
+    __attribute__((swift_context)) void *registrar, __attribute__((swift_error_result)) void **error);
+
+static PLWithMutationFn PLOriginalWithMutation;
+
+__attribute__((swiftcall)) static void PLWithMutation(
+    __attribute__((swift_indirect_result)) void *result, const void *subject, const void *keyPath,
+    const void *mutation, const void *context, const void *resultType, const void *witness,
+    __attribute__((swift_context)) void *registrar, __attribute__((swift_error_result)) void **error) {
+    PLOriginalWithMutation(result, subject, keyPath, mutation, context, resultType, witness,
+                           registrar, error);
+    if (*error || !NSThread.isMainThread) return;
+
+    // Every @Observable object in Settings comes through here (@Observable applies to classes
+    // only, so the subject is an object reference). All but the list leave at this comparison.
+    static Class listClass;
+    if (!listClass) listClass = objc_getClass(kPLSidebarNames.listClass);
+    id object = *(__unsafe_unretained id const *)subject;
+    if (!listClass || !object || object_getClass(object) != listClass) return;
+
+    if (gPLMutatedModel != object) {
+        [gPLMutatedModel release];
+        gPLMutatedModel = [object retain];
+    }
+    PLRootContext ctx;
+    if (PLResolve(&ctx)) PLInjectIfNewSnapshot(&ctx, "mutation");
+}
+
+void PLRootListHookMutations(void) {
+    void *symbol = dlsym(RTLD_DEFAULT, "$s11Observation0A9RegistrarV12withMutation2of7keyPath_q0_x_"
+                                       "s03KeyG0Cyxq_Gq0_yKXEtKAA10ObservableRzr1_lF");
+    if (symbol) MSHookFunction(symbol, (void *)PLWithMutation, (void **)&PLOriginalWithMutation);
+    PLRootLog(@"[injector] withMutation %@", symbol ? @"hooked" : @"not found");
 }
 
 void PLRootListInstallInjector(void) {
@@ -1962,27 +1988,73 @@ static BOOL PLTryOpenTweak(NSString *title) {
     return YES;
 }
 
+// The methods a pane receives a URL's parameters through.
+@protocol PLURLHandling
+@optional
+- (void)handleURL:(NSDictionary *)parameters;
+- (void)handleURL:(NSDictionary *)parameters withCompletion:(void (^)(void))completion;
+@end
+
+// "root=Title&path=A/B" as the dictionary Settings gives a pane. `title` replaces the root value,
+// which may itself have been cut at an '&'.
+static NSDictionary *PLURLParameters(NSString *url, NSString *title) {
+    NSMutableDictionary *parameters = [NSMutableDictionary dictionary];
+    NSString *query = [url substringFromIndex:NSMaxRange([url rangeOfString:@":"])];
+    for (NSString *component in [query componentsSeparatedByString:@"&"]) {
+        NSRange equals = [component rangeOfString:@"="];
+        if (equals.location == NSNotFound || equals.location == 0) continue;
+        NSString *value = [component substringFromIndex:NSMaxRange(equals)];
+        parameters[[component substringToIndex:equals.location]] = value.stringByRemovingPercentEncoding ?: value;
+    }
+    parameters[@"root"] = title;
+    return parameters;
+}
+
 // A later request replaces one still waiting for the list.
 static NSUInteger gPLOpenGeneration = 0;
 static const NSInteger kPLOpenAttempts = 40;
 static const NSTimeInterval kPLOpenRetryInterval = 0.25;
 
-static void PLScheduleOpen(NSString *title, NSUInteger generation, NSInteger attempt, NSTimeInterval delay) {
+// Hands the URL's parameters to the pane once it is on screen and done moving, which is what leads
+// on to the page named by path. The push that puts it there may come after the row is selected.
+static void PLDeliverURL(NSString *title, NSDictionary *parameters, NSUInteger generation, NSInteger attempt) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPLOpenRetryInterval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != gPLOpenGeneration) return;
+        UIViewController *pane = PLPaneCache()[title];
+        if (!pane.viewIfLoaded.window || pane.transitionCoordinator) {
+            if (attempt + 1 < kPLOpenAttempts) PLDeliverURL(title, parameters, generation, attempt + 1);
+            return;
+        }
+        PLRootLog(@"[url] handing %@ to %@", parameters, title);
+        if ([pane respondsToSelector:@selector(handleURL:withCompletion:)]) {
+            [(id<PLURLHandling>)pane handleURL:parameters withCompletion:nil];
+        } else if ([pane respondsToSelector:@selector(handleURL:)]) {
+            [(id<PLURLHandling>)pane handleURL:parameters];
+        }
+    });
+}
+
+static void PLScheduleOpen(NSString *title, NSDictionary *parameters, NSUInteger generation, NSInteger attempt, NSTimeInterval delay) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (generation != gPLOpenGeneration) return;
-        if (PLTryOpenTweak(title)) return;
+        if (PLTryOpenTweak(title)) {
+            // A URL with nothing but the root has nothing further to say to the pane.
+            if (parameters.count > 1) PLDeliverURL(title, parameters, generation, 0);
+            return;
+        }
         if (attempt + 1 >= kPLOpenAttempts) {
             PLRootLog(@"[url] gave up opening %@", title);
             return;
         }
-        PLScheduleOpen(title, generation, attempt + 1, kPLOpenRetryInterval);
+        PLScheduleOpen(title, parameters, generation, attempt + 1, kPLOpenRetryInterval);
     });
 }
 
-void PLRootListOpenTweak(NSString *title) {
-    if (!title.length) return;
-    PLRootLog(@"[url] request to open %@", title);
+void PLRootListOpenURL(NSString *url) {
+    NSString *title = PLRootListTweakTitleForURLString(url);
+    if (!title) return;
+    PLRootLog(@"[url] request to open %@", url);
     // Never inline: this is called from inside the scene delegate, and on a cold launch the list
     // does not exist yet. A launch takes a few seconds at most, which the attempts cover.
-    PLScheduleOpen(title, ++gPLOpenGeneration, 0, 0);
+    PLScheduleOpen(title, PLURLParameters(url, title), ++gPLOpenGeneration, 0, 0);
 }

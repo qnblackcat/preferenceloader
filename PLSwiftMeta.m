@@ -257,41 +257,6 @@ void PLSwiftValueInitializeWithCopy(void *destination, const void *source, const
     if (fn) fn(destination, source, metadata);
 }
 
-// The buffer's class pointer is its isa, masked before use: a packed or tagged isa read raw
-// would hand swift_allocObject something that is not a class.
-//
-// Taking the class from an existing array is what makes this possible at all. There is no way
-// to name _ContiguousArrayStorage<Element> for an element type internal to another module, but
-// the array already in the model is exactly the right specialisation.
-void *PLSwiftArrayAllocate(const void *templateField, NSInteger count,
-                           size_t stride, size_t alignmentMask) {
-    static PLAllocObjectFn allocate;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        allocate = (PLAllocObjectFn)dlsym(RTLD_DEFAULT, "swift_allocObject");
-    });
-    if (!allocate || !templateField || count <= 0 || stride == 0) return NULL;
-
-    uintptr_t template = *(const uintptr_t *)templateField;
-    if (!template) return NULL;
-    const void *storageClass = (const void *)(*(const uintptr_t *)template & 0x0000000ffffffff8ULL);
-    if (!storageClass) return NULL;
-
-    size_t bytes = kPLArrayElements + (size_t)count * stride;
-    uintptr_t buffer = (uintptr_t)allocate(storageClass, bytes,
-                                           alignmentMask < 7 ? 7 : alignmentMask);
-    if (!buffer) return NULL;
-
-    *(NSInteger *)(buffer + kPLArrayCount) = count;
-    // Capacity is stored shifted left by one; the low bit is a runtime flag, carried over from
-    // the template rather than invented.
-    uintptr_t templateFlags = *(const uintptr_t *)(template + kPLArrayCapacity) & 1;
-    *(uintptr_t *)(buffer + kPLArrayCapacity) = ((uintptr_t)count << 1) | templateFlags;
-    return (void *)buffer;
-}
-
-size_t PLSwiftArrayElementOffset(void) { return kPLArrayElements; }
-
 NSInteger PLSwiftArrayCapacity(const void *arrayField) {
     if (!arrayField) return -1;
     uintptr_t storage = *(const uintptr_t *)arrayField;
